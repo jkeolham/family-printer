@@ -890,7 +890,11 @@
     return fetch(ENDPOINT, opts).then(function (res) {
       settled = true;
       clearTimeout(timer);
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) {
+        var httpErr = new Error('HTTP ' + res.status);
+        httpErr.status = res.status;
+        throw httpErr;
+      }
       return res.text();
     }).then(function (text) {
       try { return JSON.parse(text); }
@@ -901,6 +905,13 @@
       if (!settled) clearTimeout(timer);
       if (timedOut) {
         return { ok: false, code: 'timeout', message: '응답이 늦어지고 있습니다. 잠시 뒤에 다시 시도해 주세요.', data: {} };
+      }
+      if (err && err.status) {
+        return {
+          ok: false, code: 'server_error',
+          message: '서버가 잠시 응답하지 않았습니다(HTTP ' + err.status + '). 잠시 뒤에 다시 시도해 주세요.',
+          data: { status: err.status }
+        };
       }
       return {
         ok: false, code: 'network',
