@@ -763,7 +763,8 @@
     MAX_BYTES: 30 * 1024 * 1024,
     DOC_MAX_BYTES: 20 * 1024 * 1024,   // Word(.doc/.docx) 변환 입력 상한
     DOC_CHUNK: 4 * 1024 * 1024,        // 변환 조각 크기
-    DOC_TIMEOUT: 70000,                // 조각 한 번에 주는 시간(변환은 서버에서 30~60초)
+    DOC_TIMEOUT: 70000,                // 조각 전송 한 번에 주는 시간
+    DOC_CONVERT_TIMEOUT: 180000,       // 마지막 조각(실제 변환) — 큰 문서는 1~3분 걸린다
     MAX_SHEETS: 100,          // 101장 이상 접수 차단
     CONFIRM_FROM: 31,         // 31장 이상 확인
     COLOR_CONFIRM_FROM: 15,   // 컬러 15장 이상 확인
@@ -1712,7 +1713,7 @@
           mime: f.type || '',
           size: f.size,
           data: bytesToBase64(new Uint8Array(buf))
-        }, CFG.DOC_TIMEOUT).then(function (res) {
+        }, i === total - 1 ? CFG.DOC_CONVERT_TIMEOUT : CFG.DOC_TIMEOUT).then(function (res) {
           if (handleCommonError(res)) throw new Error('기기 인증이 필요합니다. PIN을 다시 입력해 주세요.');
           if (!res.ok) throw new Error(res.message || demoteMsg(res.code));
           if (onProgress) onProgress(i + 1, total);
