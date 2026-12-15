@@ -529,10 +529,10 @@
               <path d="M12 16.5V5.5"/><path d="M7.5 10 12 5.5 16.5 10"/><path d="M4.5 15.5v2.2A1.8 1.8 0 0 0 6.3 19.5h11.4a1.8 1.8 0 0 0 1.8-1.8v-2.2"/>
             </svg>
           </span>
-          <span class="drop-title">PDF · 사진 고르기</span>
-          <span class="drop-sub">PDF 하나 또는 사진 여러 장 · 최대 30 MB</span>
+          <span class="drop-title">PDF · 사진 · Word 고르기</span>
+          <span class="drop-sub">PDF 하나 · 사진 여러 장 · Word(.doc/.docx) · 최대 30 MB</span>
         </label>
-        <input type="file" id="fileInput" accept="application/pdf,.pdf,image/*,.jpg,.jpeg,.png,.webp,.gif,.bmp" class="visually-hidden" multiple>
+        <input type="file" id="fileInput" accept="application/pdf,.pdf,image/*,.jpg,.jpeg,.png,.webp,.gif,.bmp,.doc,.docx,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.hwp,.hwpx" class="visually-hidden" multiple>
 
         <div class="file-chip" id="fileMeta" hidden>
           <span class="file-ico" id="fileIco" aria-hidden="true">PDF</span>
@@ -540,8 +540,12 @@
           <button type="button" class="icon-btn" id="fileRemove" aria-label="고른 파일 지우기">✕</button>
         </div>
         <div class="img-note" id="imgNote" hidden>
-          <span>사진은 고른 순서대로 한 장씩 A4로 맞춰 담깁니다.</span>
+          <span id="imgNoteText">사진은 고른 순서대로 한 장씩 A4로 맞춰 담깁니다.</span>
           <button type="button" class="link-btn" id="imgReselect">다시 고르기</button>
+        </div>
+        <div class="img-note" id="hwpNote">
+          <span>HWP 파일은 피클에게 요청해서 PDF로 변환하세요.</span>
+          <button type="button" class="link-btn" id="hwpCopyBtn">프롬프트 복사</button>
         </div>
 
         <div class="presets" role="group" aria-label="빠른 설정">
@@ -671,9 +675,18 @@
       </ul>
     </div>
     <div class="card guide-card">
+      <h2>Word · HWP 문서</h2>
+      <ul class="guide-list">
+        <li><b>Word(.doc·.docx)</b> — 파일을 고르면 서버에서 PDF로 자동 바꾼 뒤 인쇄합니다. 쪽수·장수 계산은 PDF와 같고 20 MB까지 됩니다.</li>
+        <li><b>HWP(.hwp·.hwpx)</b> — HWP 파일은 피클에게 요청해서 PDF로 변환하세요. 아래 버튼으로 요청 문구를 복사해 피클 채팅에 붙여 넣으면 됩니다.</li>
+      </ul>
+      <button type="button" class="btn ghost block" id="hwpCopyBtn2" style="margin-top:10px">프롬프트 복사</button>
+    </div>
+    <div class="card guide-card">
       <h2>사용법</h2>
       <ul class="guide-list">
         <li><b>사진 인쇄</b> — JPG·PNG·WebP·GIF·BMP 사진은 여러 장을 골라도 A4 PDF로 자동 변환해 한 번에 보냅니다. 사진은 외부로 보내지 않고 이 기기 안에서만 바꿉니다.</li>
+        <li><b>Word 인쇄</b> — .doc·.docx 파일을 고르면 서버에서 PDF로 바꿔 인쇄합니다. 변환용 임시 문서는 바이트를 읽은 뒤 바로 지웁니다.</li>
         <li>PIN은 처음 한 번만 입력합니다. 같은 기기에서는 30일 동안 기억합니다.</li>
         <li>PIN은 영문(대소문자)·숫자·기호 6~30자리입니다. 대소문자를 구분하고 공백은 쓸 수 없습니다.</li>
         <li>기기 인증이 만료되면 화면 위에 안내가 뜨고, 그때 PIN을 다시 한 번 입력하면 됩니다.</li>
@@ -748,6 +761,9 @@
   var CFG = {
     CHUNK: 4 * 1024 * 1024,
     MAX_BYTES: 30 * 1024 * 1024,
+    DOC_MAX_BYTES: 20 * 1024 * 1024,   // Word(.doc/.docx) 변환 입력 상한
+    DOC_CHUNK: 4 * 1024 * 1024,        // 변환 조각 크기
+    DOC_TIMEOUT: 70000,                // 조각 한 번에 주는 시간(변환은 서버에서 30~60초)
     MAX_SHEETS: 100,          // 101장 이상 접수 차단
     CONFIRM_FROM: 31,         // 31장 이상 확인
     COLOR_CONFIRM_FROM: 15,   // 컬러 15장 이상 확인
@@ -776,6 +792,8 @@
     pageSource: null,
     imgCount: 0,
     converting: false,
+    convertKind: '',
+    docOrigin: null,
     imgSeq: 0,
     options: { copies: 1, color: 'color', pagesMode: 'all', pages: '', orientation: 'auto', nup: 1, duplex: 'none' },
     preset: 'basic',
@@ -1147,18 +1165,20 @@
    * =======================================================*/
   function resetInput() { try { $('fileInput').value = ''; } catch (e) {} }
 
-  /** PDF 한 개 — 기존과 같은 경로. */
-  function acceptFile(f) {
+  /** PDF 한 개 — 기존과 같은 경로. docNote 가 있으면 'DOCX → PDF 자동 변환됨'을 붙인다. */
+  function acceptFile(f, docNote) {
     if (!f) return;
     if (f.size > CFG.MAX_BYTES) {
       alertSheet('30 MB를 넘습니다', '30 MB까지 보낼 수 있습니다. 나눠서 보내거나 비서 채팅으로 PDF를 보내 주세요.', 'danger');
       return;
     }
 
-    // 사진 변환 상태를 먼저 거둔다 (진행 중이던 변환 결과 무시)
+    // 사진/문서 변환 상태를 먼저 거둔다 (진행 중이던 변환 결과 무시)
     st.imgSeq++;
     st.converting = false;
+    st.convertKind = '';
     st.imgCount = 0;
+    st.docOrigin = docNote || null;
     $('imgNote').hidden = true;
     $('fileIco').textContent = 'PDF';
 
@@ -1186,9 +1206,19 @@
         var est = estimatePdfPages(buf);
         st.pageCount = est.count;
         st.pageSource = est.source;
-        var line = fmtBytes(f.size);
-        line += est.count ? ' · ' + fmt(est.count) + '쪽' : ' · 페이지 수는 서버에서 확인';
+        var line;
+        if (st.docOrigin) {
+          line = st.docOrigin + ' → PDF 자동 변환됨 (총 ' +
+            (est.count ? fmt(est.count) + '쪽' : '쪽수는 서버에서 확인') + ' · ' + fmtBytes(f.size) + ')';
+        } else {
+          line = fmtBytes(f.size);
+          line += est.count ? ' · ' + fmt(est.count) + '쪽' : ' · 페이지 수는 서버에서 확인';
+        }
         $('fileSub').textContent = line;
+        if (st.docOrigin) {
+          $('imgNoteText').textContent = 'Word 문서를 서버에서 PDF로 바꿔 인쇄합니다. 쪽수·장수는 PDF와 같습니다.';
+          $('imgNote').hidden = false;
+        }
         setPreset(st.preset);
         updatePlanCard();
         return sha256Hex(buf).then(function (h) { st.fileSha = h; });
@@ -1201,36 +1231,56 @@
   function clearFile() {
     st.imgSeq++;
     st.converting = false;
+    st.convertKind = '';
+    st.docOrigin = null;
     st.imgCount = 0;
     st.file = null; st.fileSha = null; st.pageCount = null; st.pageSource = null; st.jobId = null;
     $('fileMeta').hidden = true;
     $('imgNote').hidden = true;
+    $('imgNoteText').textContent = '사진은 고른 순서대로 한 장씩 A4로 맞춰 담깁니다.';
     $('fileIco').textContent = 'PDF';
     $('fileInput').value = '';
     updatePlanCard();
   }
 
-  /** 파일/사진 선택 진입점 — PDF는 그대로, 사진은 A4 PDF로 묶는다. */
+  /** 파일/사진 선택 진입점 — PDF·사진은 그대로, Word는 PDF로 바꿔, HWP는 피클에게. */
   function handleFileList(list) {
     var files = [], i;
     for (i = 0; list && i < list.length; i++) files.push(list[i]);
     resetInput();
     if (!files.length) return;
 
-    var pdfs = [], imgs = [], others = [];
+    var pdfs = [], imgs = [], docs = [], hwps = [], others = [];
     for (i = 0; i < files.length; i++) {
       var kind = classifyFile(files[i]);
       if (kind === 'pdf') pdfs.push(files[i]);
       else if (kind === 'image') imgs.push(files[i]);
+      else if (kind === 'doc') docs.push(files[i]);
+      else if (kind === 'hwp') hwps.push(files[i]);
       else others.push(files[i]);
     }
 
+    if (hwps.length) { showHwpSheet(); return; }
+
     if (others.length) {
-      alertSheet('PDF 또는 사진을 골라 주세요', 'PDF 한 개 또는 사진(JPG·PNG·WebP·GIF·BMP) 여러 장을 보낼 수 있습니다.', 'danger');
+      alertSheet('PDF · 사진 · Word만 보낼 수 있습니다',
+        'PDF 하나, 사진(JPG·PNG·WebP·GIF·BMP) 여러 장, Word(.doc·.docx) 하나를 보낼 수 있습니다. HWP 파일은 피클에게 요청해서 PDF로 변환하세요.', 'danger');
       return;
     }
     if (pdfs.length && imgs.length) {
       alertSheet('섞어서 고를 수 없습니다', 'PDF는 한 개씩, 사진은 여러 장을 한 번에 고를 수 있습니다. 둘을 함께 고르면 바꾸지 않습니다.', 'danger');
+      return;
+    }
+    if (docs.length > 1) {
+      alertSheet('Word 문서는 한 번에 하나만', 'Word 문서를 여러 개 보내려면 PDF로 바꾼 뒤 한 개씩 보내 주세요.', 'danger');
+      return;
+    }
+    if (docs.length === 1) {
+      if (pdfs.length || imgs.length) {
+        alertSheet('섞어서 고를 수 없습니다', 'Word 문서는 한 번에 하나씩 보내 주세요. PDF·사진과 함께 고르면 바꾸지 않습니다.', 'danger');
+        return;
+      }
+      acceptDoc(docs[0]);
       return;
     }
     if (pdfs.length > 1) {
@@ -1298,6 +1348,8 @@
     var name = String((f && f.name) || '');
     if (t === 'application/pdf' || /\.pdf$/i.test(name)) return 'pdf';
     if (t.indexOf('image/') === 0 || IMG_EXT_RE.test(name)) return 'image';
+    if (t === 'application/msword' || t === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || /\.docx?$/i.test(name)) return 'doc';
+    if (/\.hwpx?$/i.test(name) || t.indexOf('haansofthwp') >= 0) return 'hwp';
     return 'other';
   }
 
@@ -1544,6 +1596,8 @@
     }
     var seq = ++st.imgSeq;
     st.converting = true;
+    st.convertKind = 'image';
+    st.docOrigin = null;
     st.file = null; st.fileSha = null; st.pageCount = null; st.pageSource = null; st.jobId = null;
     st.imgCount = 0;
 
@@ -1552,6 +1606,7 @@
     $('fileName').textContent = '사진 ' + files.length + '장';
     $('fileSub').textContent = 'A4 PDF로 바꾸는 중… 0/' + files.length;
     $('imgNote').hidden = true;
+    $('imgNoteText').textContent = '사진은 고른 순서대로 한 장씩 A4로 맞춰 담깁니다.';
     updatePlanCard();
 
     convertFilesToPdf(files, function (done, total) {
@@ -1581,6 +1636,186 @@
       clearFile();
       alertSheet('사진을 PDF로 바꾸지 못했습니다',
         (err && err.message) ? err.message : '사진을 읽지 못했습니다. JPG·PNG로 바꿔 다시 시도해 주세요.', 'danger');
+    });
+  }
+
+  /* ---------------------------------------------------------
+   * 5-c. Word(.doc/.docx) → PDF (서버 변환, GAS convert_doc)
+   *   변환 결과 PDF를 기존 acceptFile() 경로로 넘겨 쪽수·장수·청크 업로드를 그대로 쓴다.
+   * -------------------------------------------------------*/
+  var DOC_EXT_RE = /\.docx?$/i;
+
+  function acceptDoc(f) {
+    if (!f) return;
+    if (f.size > CFG.DOC_MAX_BYTES) {
+      alertSheet('Word 문서가 너무 큽니다',
+        fmtBytes(f.size) + '입니다. Word 문서는 20 MB까지 PDF로 바꿀 수 있습니다. PDF로 저장해 올리거나 나눠 주세요.', 'danger');
+      return;
+    }
+    if (!st.device) {
+      alertSheet('기기 등록이 먼저입니다', 'Word 문서를 PDF로 바꾸려면 이 기기를 먼저 등록해 주세요. PIN을 입력하면 바로 쓸 수 있습니다.', 'warn');
+      return;
+    }
+
+    var seq = ++st.imgSeq;
+    st.converting = true;
+    st.convertKind = 'doc';
+    st.docOrigin = null;
+    st.file = null; st.fileSha = null; st.pageCount = null; st.pageSource = null; st.jobId = null;
+    st.imgCount = 0;
+
+    $('fileMeta').hidden = false;
+    $('fileIco').textContent = 'DOC';
+    $('fileName').textContent = f.name;
+    $('fileSub').textContent = 'Word 문서 → PDF로 변환 중…';
+    $('imgNote').hidden = true;
+    updatePlanCard();
+
+    var kind = DOC_EXT_RE.test(f.name) && /\.docx$/i.test(f.name) ? 'DOCX' : 'DOC';
+
+    convertDocToPdf(f, function (sent, total) {
+      if (seq !== st.imgSeq) return;
+      $('fileSub').textContent = 'Word 문서 → PDF로 변환 중… ' + sent + '/' + total;
+    }).then(function (pdf) {
+      if (seq !== st.imgSeq) return;
+      st.converting = false;
+      st.convertKind = '';
+      acceptFile(pdf, kind);
+    }).catch(function (err) {
+      if (seq !== st.imgSeq) return;
+      st.converting = false;
+      st.convertKind = '';
+      clearFile();
+      alertSheet('PDF로 바꾸지 못했습니다',
+        (err && err.message) ? err.message : 'Word 문서를 읽지 못했습니다. PDF로 저장해 올려 주세요.', 'danger');
+    });
+  }
+
+  /** 4 MB 조각으로 convert_doc 를 차례로 보내고, 마지막 응답의 PDF를 File 로 만든다. */
+  function convertDocToPdf(f, onProgress) {
+    var total = Math.max(1, Math.ceil(f.size / CFG.DOC_CHUNK));
+    var uploadId = uuidv4();
+    var index = 0;
+
+    function step() {
+      if (index >= total) return Promise.resolve(null);
+      var i = index++;
+      var start = i * CFG.DOC_CHUNK;
+      var end = Math.min(f.size, start + CFG.DOC_CHUNK);
+      return f.slice(start, end).arrayBuffer().then(function (buf) {
+        return rpc('convert_doc', {
+          token: st.device.token,
+          upload_id: uploadId,
+          index: i,
+          total: total,
+          filename: f.name,
+          mime: f.type || '',
+          size: f.size,
+          data: bytesToBase64(new Uint8Array(buf))
+        }, CFG.DOC_TIMEOUT).then(function (res) {
+          if (handleCommonError(res)) throw new Error('기기 인증이 필요합니다. PIN을 다시 입력해 주세요.');
+          if (!res.ok) throw new Error(res.message || demoteMsg(res.code));
+          if (onProgress) onProgress(i + 1, total);
+          if (res.data && res.data.done === true) return pdfFileFromBase64(res.data, f.name);
+          return step();
+        });
+      });
+    }
+
+    return step().then(function (out) {
+      if (out) return out;
+      throw new Error('변환 응답을 받지 못했습니다. 다시 시도해 주세요.');
+    });
+  }
+
+  function demoteMsg(code) {
+    if (code === 'unsupported') return 'Word 문서(.doc·.docx)만 PDF로 바꿀 수 있습니다.';
+    if (code === 'too_large') return 'Word 문서가 너무 큽니다. 20 MB까지 바꿀 수 있습니다.';
+    if (code === 'rate_limited') return '변환이 너무 많았습니다. 잠시 뒤에 다시 시도해 주세요.';
+    if (code === 'convert_unavailable') return 'PDF 변환 기능이 아직 켜지지 않았습니다. 함장걸 님께 알려 주세요.';
+    return 'PDF로 바꾸지 못했습니다. 다시 시도해 주세요.';
+  }
+
+  function pdfFileFromBase64(data, sourceName) {
+    var raw = String(data.pdf_base64 || '');
+    if (!raw) throw new Error('변환된 PDF가 비어 있습니다. 다시 시도해 주세요.');
+    var bin = atob(raw);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i) & 255;
+    var name = data.name || (String(sourceName || '문서').replace(DOC_EXT_RE, '') + '.pdf');
+    var file = null;
+    try { file = new File([bytes], name, { type: 'application/pdf' }); }
+    catch (e) {
+      file = new Blob([bytes], { type: 'application/pdf' });
+      try { file.name = name; } catch (e2) {}
+    }
+    if (!file.name) { try { file.name = name; } catch (e3) {} }
+    return file;
+  }
+
+  /* ---------------------------------------------------------
+   * 5-d. HWP 안내 — "HWP 파일은 피클에게 요청해서 PDF로 변환하세요."
+   * -------------------------------------------------------*/
+  var HWP_PROMPT = '첨부한 HWP 파일을 인쇄용 PDF로 변환해 주세요.';
+  var HWP_GUIDE = 'HWP 파일은 피클에게 요청해서 PDF로 변환하세요.';
+
+  function legacyCopy(text) {
+    return new Promise(function (resolve, reject) {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-1000px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { ta.setSelectionRange(0, ta.value.length); } catch (e) {}
+        var ok = document.execCommand && document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) resolve(true); else reject(new Error('copy failed'));
+      } catch (e) { reject(e); }
+    });
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(function () { return true; })
+        .catch(function () { return legacyCopy(text); });
+    }
+    return legacyCopy(text);
+  }
+
+  function copyHwpPrompt(btn) {
+    var label = btn ? btn.getAttribute('data-label') || btn.textContent : '';
+    return copyText(HWP_PROMPT).then(function () {
+      if (btn) {
+        if (!btn.getAttribute('data-label')) btn.setAttribute('data-label', label);
+        btn.textContent = '복사됨!';
+        setTimeout(function () { btn.textContent = btn.getAttribute('data-label') || '프롬프트 복사'; }, 1800);
+      }
+      toast('요청 문구를 복사했습니다. 피클 채팅에 붙여 넣어 주세요.');
+    }).catch(function () {
+      toast('복사하지 못했습니다. 문구를 길게 눌러 직접 복사해 주세요.');
+    });
+  }
+
+  function showHwpSheet() {
+    var box = el('div');
+    box.appendChild(el('p', null, HWP_GUIDE));
+    var p2 = el('p', 'tiny muted', HWP_PROMPT);
+    p2.style.marginTop = '10px';
+    box.appendChild(p2);
+
+    var copyAction = {
+      label: '프롬프트 복사', kind: 'primary', keepOpen: true,
+      onClick: function () { copyHwpPrompt(copyAction._btn); },
+      ref: function (b) { copyAction._btn = b; }
+    };
+
+    openSheet({
+      title: 'HWP 파일은 PDF로 바꿔 주세요', node: box, tone: 'warn', stack: true,
+      actions: [copyAction, { label: '닫기', kind: 'ghost', onClick: closeSheet }]
     });
   }
 
@@ -1697,9 +1932,12 @@
     noteEl.textContent = st.file ? optionSummary() : 'PDF나 사진을 고르면 장수를 계산해 드립니다.';
 
     if (st.converting) {
+      var isDoc = st.convertKind === 'doc';
       $('planPages').textContent = '변환 중';
-      totalEl.textContent = 'A4 PDF로 변환 중';
-      noteEl.textContent = '사진을 이 기기 안에서만 A4 PDF로 바꾸는 중입니다.';
+      totalEl.textContent = isDoc ? 'Word → PDF 변환 중' : 'A4 PDF로 변환 중';
+      noteEl.textContent = isDoc
+        ? '서버에서 Word 문서를 PDF로 바꾸는 중입니다. 20 MB까지 됩니다.'
+        : '사진을 이 기기 안에서만 A4 PDF로 바꾸는 중입니다.';
       btn.disabled = true;
       return;
     }
@@ -2339,6 +2577,8 @@
     $('fileInput').addEventListener('change', onFileChange);
     $('fileRemove').addEventListener('click', clearFile);
     $('imgReselect').addEventListener('click', function () { $('fileInput').click(); });
+    $('hwpCopyBtn').addEventListener('click', function () { copyHwpPrompt($('hwpCopyBtn')); });
+    $('hwpCopyBtn2').addEventListener('click', function () { copyHwpPrompt($('hwpCopyBtn2')); });
 
     // 드래그 앤 드롭 (PDF 1개 또는 사진 여러 장)
     var dz = $('dropZone');

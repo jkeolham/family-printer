@@ -1,5 +1,5 @@
 /* 가족 프린터 — 앱 셸 캐시 (네트워크 우선, 실패 시 캐시) */
-var CACHE = 'family-printer-v1';
+var CACHE = 'family-printer-v2';
 var SHELL = [
   './',
   './index.html',
