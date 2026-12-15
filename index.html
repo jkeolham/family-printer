@@ -1155,6 +1155,13 @@
       return;
     }
 
+    // 사진 변환 상태를 먼저 거둔다 (진행 중이던 변환 결과 무시)
+    st.imgSeq++;
+    st.converting = false;
+    st.imgCount = 0;
+    $('imgNote').hidden = true;
+    $('fileIco').textContent = 'PDF';
+
     st.file = f;
     st.pageCount = null;
     st.pageSource = null;
