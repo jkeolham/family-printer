@@ -205,6 +205,16 @@
   .file-lines{display:flex;flex-direction:column;min-width:0;flex:1}
   .file-lines b{font-size:14px;font-weight:800;word-break:break-all;line-height:1.3}
   .file-lines i{font-style:normal;font-size:12px;color:var(--muted);margin-top:2px}
+  .img-note{
+    display:flex;align-items:center;justify-content:space-between;gap:10px;
+    margin-top:8px;padding:0 2px;font-size:12px;color:var(--muted);line-height:1.45;
+  }
+  .img-note[hidden]{display:none}
+  .link-btn{
+    flex:none;border:0;background:transparent;color:var(--brand);
+    font-size:12.5px;font-weight:800;padding:6px 8px;border-radius:9px;
+  }
+  .link-btn:active{background:var(--brand-soft)}
 
   /* ── 프리셋 ── */
   .presets{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:16px}
@@ -519,15 +529,19 @@
               <path d="M12 16.5V5.5"/><path d="M7.5 10 12 5.5 16.5 10"/><path d="M4.5 15.5v2.2A1.8 1.8 0 0 0 6.3 19.5h11.4a1.8 1.8 0 0 0 1.8-1.8v-2.2"/>
             </svg>
           </span>
-          <span class="drop-title">PDF 고르기</span>
-          <span class="drop-sub">여기를 누르거나 파일을 끌어다 놓으세요 · 최대 30 MB</span>
+          <span class="drop-title">PDF · 사진 고르기</span>
+          <span class="drop-sub">PDF 하나 또는 사진 여러 장 · 최대 30 MB</span>
         </label>
-        <input type="file" id="fileInput" accept="application/pdf,.pdf" class="visually-hidden">
+        <input type="file" id="fileInput" accept="application/pdf,.pdf,image/*,.jpg,.jpeg,.png,.webp,.gif,.bmp" class="visually-hidden" multiple>
 
         <div class="file-chip" id="fileMeta" hidden>
-          <span class="file-ico" aria-hidden="true">PDF</span>
+          <span class="file-ico" id="fileIco" aria-hidden="true">PDF</span>
           <span class="file-lines"><b id="fileName"></b><i id="fileSub"></i></span>
           <button type="button" class="icon-btn" id="fileRemove" aria-label="고른 파일 지우기">✕</button>
+        </div>
+        <div class="img-note" id="imgNote" hidden>
+          <span>사진은 고른 순서대로 한 장씩 A4로 맞춰 담깁니다.</span>
+          <button type="button" class="link-btn" id="imgReselect">다시 고르기</button>
         </div>
 
         <div class="presets" role="group" aria-label="빠른 설정">
@@ -622,7 +636,7 @@
           <span class="plan-chip" id="planPages">파일 없음</span>
         </div>
         <div class="plan-total" id="planTotal">–</div>
-        <div class="plan-note" id="planNote">PDF를 고르면 장수를 계산해 드립니다.</div>
+        <div class="plan-note" id="planNote">PDF나 사진을 고르면 장수를 계산해 드립니다.</div>
       </div>
     </div>
   </section>
@@ -659,6 +673,7 @@
     <div class="card guide-card">
       <h2>사용법</h2>
       <ul class="guide-list">
+        <li><b>사진 인쇄</b> — JPG·PNG·WebP·GIF·BMP 사진은 여러 장을 골라도 A4 PDF로 자동 변환해 한 번에 보냅니다. 사진은 외부로 보내지 않고 이 기기 안에서만 바꿉니다.</li>
         <li>PIN은 처음 한 번만 입력합니다. 같은 기기에서는 30일 동안 기억합니다.</li>
         <li>PIN은 영문(대소문자)·숫자·기호 6~30자리입니다. 대소문자를 구분하고 공백은 쓸 수 없습니다.</li>
         <li>기기 인증이 만료되면 화면 위에 안내가 뜨고, 그때 PIN을 다시 한 번 입력하면 됩니다.</li>
@@ -759,6 +774,9 @@
     fileSha: null,
     pageCount: null,
     pageSource: null,
+    imgCount: 0,
+    converting: false,
+    imgSeq: 0,
     options: { copies: 1, color: 'color', pagesMode: 'all', pages: '', orientation: 'auto', nup: 1, duplex: 'none' },
     preset: 'basic',
     jobId: null,
@@ -1127,6 +1145,9 @@
   /* =========================================================
    * 5. 파일 선택
    * =======================================================*/
+  function resetInput() { try { $('fileInput').value = ''; } catch (e) {} }
+
+  /** PDF 한 개 — 기존과 같은 경로. */
   function acceptFile(f) {
     if (!f) return;
     if (f.size > CFG.MAX_BYTES) {
@@ -1171,21 +1192,50 @@
   }
 
   function clearFile() {
+    st.imgSeq++;
+    st.converting = false;
+    st.imgCount = 0;
     st.file = null; st.fileSha = null; st.pageCount = null; st.pageSource = null; st.jobId = null;
     $('fileMeta').hidden = true;
+    $('imgNote').hidden = true;
+    $('fileIco').textContent = 'PDF';
     $('fileInput').value = '';
     updatePlanCard();
   }
 
-  function onFileChange(ev) {
-    var f = ev.target.files && ev.target.files[0];
-    if (!f) return;
-    if (f.size > CFG.MAX_BYTES) {
-      alertSheet('30 MB를 넘습니다', '30 MB까지 보낼 수 있습니다. 나눠서 보내거나 비서 채팅으로 PDF를 보내 주세요.', 'danger');
-      ev.target.value = '';
+  /** 파일/사진 선택 진입점 — PDF는 그대로, 사진은 A4 PDF로 묶는다. */
+  function handleFileList(list) {
+    var files = [], i;
+    for (i = 0; list && i < list.length; i++) files.push(list[i]);
+    resetInput();
+    if (!files.length) return;
+
+    var pdfs = [], imgs = [], others = [];
+    for (i = 0; i < files.length; i++) {
+      var kind = classifyFile(files[i]);
+      if (kind === 'pdf') pdfs.push(files[i]);
+      else if (kind === 'image') imgs.push(files[i]);
+      else others.push(files[i]);
+    }
+
+    if (others.length) {
+      alertSheet('PDF 또는 사진을 골라 주세요', 'PDF 한 개 또는 사진(JPG·PNG·WebP·GIF·BMP) 여러 장을 보낼 수 있습니다.', 'danger');
       return;
     }
-    acceptFile(f);
+    if (pdfs.length && imgs.length) {
+      alertSheet('섞어서 고를 수 없습니다', 'PDF는 한 개씩, 사진은 여러 장을 한 번에 고를 수 있습니다. 둘을 함께 고르면 바꾸지 않습니다.', 'danger');
+      return;
+    }
+    if (pdfs.length > 1) {
+      alertSheet('PDF는 한 번에 하나만', 'PDF를 여러 개 보내려면 한 개씩 보내 주세요. 사진은 여러 장을 한 번에 보낼 수 있습니다.', 'danger');
+      return;
+    }
+    if (pdfs.length === 1) { acceptFile(pdfs[0]); return; }
+    startImageConversion(imgs);
+  }
+
+  function onFileChange(ev) {
+    handleFileList(ev.target.files);
   }
 
   /**
@@ -1220,6 +1270,311 @@
     if (pages > 0) return { count: pages, source: 'objects' };
     if (maxCount > 0) return { count: maxCount, source: 'count' };
     return { count: null, source: 'unknown' };
+  }
+
+  /* ---------------------------------------------------------
+   * 5-b. 사진 → A4 PDF (전부 이 기기 안에서, 서버 전송 없음)
+   * -------------------------------------------------------*/
+  var IMG_EXT_RE = /\.(jpe?g|jfif|png|webp|gif|bmp|avif|heic|heif)$/i;
+
+  var CFG_IMG = {
+    MAX_IMAGES: 30,
+    PAGE_W: 595, PAGE_H: 842,   // A4 (pt)
+    MARGIN: 24,                 // 여백 (pt, 약 8.5mm)
+    DPI_MAX: 300,
+    MAX_PX_W: 2480, MAX_PX_H: 3508,  // 300DPI A4 상한
+    QUALITY: 0.88
+  };
+
+  function classifyFile(f) {
+    var t = String((f && f.type) || '').toLowerCase();
+    var name = String((f && f.name) || '');
+    if (t === 'application/pdf' || /\.pdf$/i.test(name)) return 'pdf';
+    if (t.indexOf('image/') === 0 || IMG_EXT_RE.test(name)) return 'image';
+    return 'other';
+  }
+
+  /* ─── image-pdf: DOM 비의존 순수 구역 (로컬 단위 검증 대상) ─── */
+  function u8FromAscii(s) {
+    var out = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xFF;
+    return out;
+  }
+  function pdfNum(v) {
+    var n = Math.round(Number(v) * 100) / 100;
+    return String(n === 0 ? 0 : n);
+  }
+  function pad10(n) {
+    var s = String(n); while (s.length < 10) s = '0' + s; return s;
+  }
+  /** JPEG SOF의 성분 수(1=Gray, 3=RGB, 4=CMYK). 못 찾으면 3. */
+  function jpegComponents(u8) {
+    if (u8.length < 4 || u8[0] !== 0xFF || u8[1] !== 0xD8) return 3;
+    var i = 2;
+    while (i + 3 < u8.length) {
+      if (u8[i] !== 0xFF) { i++; continue; }
+      var m = u8[i + 1];
+      if (m === 0xFF) { i++; continue; }
+      if (m === 0x01 || (m >= 0xD0 && m <= 0xD7)) { i += 2; continue; }
+      if (m === 0xD8 || m === 0xD9 || m === 0xDA) break;
+      var segLen = (u8[i + 2] << 8) | u8[i + 3];
+      if (segLen < 2) break;
+      if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) {
+        var nf = u8[i + 9];
+        return (nf === 1 || nf === 3 || nf === 4) ? nf : 3;
+      }
+      i += 2 + segLen;
+    }
+    return 3;
+  }
+  /**
+   * pages: [{ bytes:Uint8Array(JPEG), w, h, drawW, drawH, x, y, gray }]
+   * → PDF 1.4 Blob (장마다 /Filter /DCTDecode 이미지 XObject 1개)
+   */
+  function buildJpegPdf(pages) {
+    var n = pages.length;
+    var parts = [], len = 0, offsets = {};
+    function put(d) {
+      var u = (typeof d === 'string') ? u8FromAscii(d) : d;
+      parts.push(u); len += u.length;
+    }
+    function objStart(num) { offsets[num] = len; put(num + ' 0 obj\n'); }
+
+    put('%PDF-1.4\n');
+    put(new Uint8Array([0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A]));
+
+    objStart(1);
+    put('<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+    var kids = '';
+    for (var i = 0; i < n; i++) kids += (kids ? ' ' : '') + (3 + i * 3) + ' 0 R';
+    objStart(2);
+    put('<< /Type /Pages /Count ' + n + ' /Kids [' + kids + '] >>\nendobj\n');
+
+    for (i = 0; i < n; i++) {
+      var p = pages[i];
+      var pw = p.pageW || 595, ph = p.pageH || 842;
+      var pageNum = 3 + i * 3, contentNum = pageNum + 1, imgNum = pageNum + 2;
+      var content = 'q\n' + pdfNum(p.drawW) + ' 0 0 ' + pdfNum(p.drawH) + ' ' +
+                    pdfNum(p.x) + ' ' + pdfNum(p.y) + ' cm\n/Im0 Do\nQ\n';
+
+      objStart(contentNum);
+      put('<< /Length ' + content.length + ' >>\nstream\n');
+      put(content);
+      put('endstream\nendobj\n');
+
+      objStart(pageNum);
+      put('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + pw + ' ' + ph + '] ' +
+          '/Resources << /XObject << /Im0 ' + imgNum + ' 0 R >> /ProcSet [/PDF /ImageC] >> ' +
+          '/Contents ' + contentNum + ' 0 R >>\nendobj\n');
+
+      objStart(imgNum);
+      put('<< /Type /XObject /Subtype /Image /Width ' + p.w + ' /Height ' + p.h +
+          ' /ColorSpace /' + (p.gray ? 'DeviceGray' : 'DeviceRGB') +
+          ' /BitsPerComponent 8 /Filter /DCTDecode /Length ' + p.bytes.length + ' >>\nstream\n');
+      put(p.bytes);
+      put('\nendstream\nendobj\n');
+    }
+
+    var count = 3 * n + 2;
+    var xrefStart = len;
+    var xref = 'xref\n0 ' + (count + 1) + '\n0000000000 65535 f \n';
+    for (var k = 1; k <= count; k++) xref += pad10(offsets[k]) + ' 00000 n \n';
+    xref += 'trailer\n<< /Size ' + (count + 1) + ' /Root 1 0 R >>\nstartxref\n' + xrefStart + '\n%%EOF\n';
+    put(xref);
+
+    return new Blob(parts, { type: 'application/pdf' });
+  }
+  /* ─── /image-pdf ─── */
+
+  /** 사진 1장 디코딩 — EXIF 방향 반영(createImageBitmap), 실패하면 <img> 대체. */
+  function loadImageSource(file) {
+    return new Promise(function (resolve, reject) {
+      var done = false;
+      function ok(obj) { if (done) { if (obj.release) obj.release(); return; } done = true; resolve(obj); }
+      function fail() { if (done) return; done = true; reject(new Error('decode')); }
+
+      function viaTag() {
+        var url;
+        try { url = URL.createObjectURL(file); } catch (e) { fail(); return; }
+        var img = new Image();
+        img.onload = function () {
+          var w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+          if (!w || !h) { URL.revokeObjectURL(url); fail(); return; }
+          ok({ source: img, width: w, height: h, release: function () { URL.revokeObjectURL(url); } });
+        };
+        img.onerror = function () { URL.revokeObjectURL(url); fail(); };
+        img.src = url;
+      }
+
+      if (typeof createImageBitmap === 'function') {
+        var p = null;
+        try { p = createImageBitmap(file, { imageOrientation: 'from-image' }); } catch (e) { p = null; }
+        if (p && typeof p.then === 'function') {
+          p.then(function (bmp) {
+            ok({ source: bmp, width: bmp.width, height: bmp.height, release: function () { try { bmp.close(); } catch (e) {} } });
+          }, function () { if (!done) viaTag(); });
+          return;
+        }
+      }
+      viaTag();
+    });
+  }
+
+  function canvasToJpegBytes(canvas, quality) {
+    return new Promise(function (resolve, reject) {
+      if (typeof canvas.toBlob === 'function') {
+        canvas.toBlob(function (blob) {
+          if (!blob) { reject(new Error('jpeg')); return; }
+          blob.arrayBuffer().then(function (buf) { resolve(new Uint8Array(buf)); }, function () { reject(new Error('jpeg')); });
+        }, 'image/jpeg', quality);
+        return;
+      }
+      try {
+        var d = canvas.toDataURL('image/jpeg', quality);
+        var bin = atob((d.split(',')[1] || ''));
+        var u8 = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+        resolve(u8);
+      } catch (e) { reject(new Error('jpeg')); }
+    });
+  }
+
+  /** 사진 1장 → A4 한 쪽(비율 유지·가운데·흰 배경, 300DPI 상한 리사이즈). */
+  function imageFileToPage(file, opt) {
+    return loadImageSource(file).then(function (img) {
+      var release = img.release;
+      try {
+        var iw = img.width, ih = img.height;
+        var boxW = CFG_IMG.PAGE_W - CFG_IMG.MARGIN * 2;
+        var boxH = CFG_IMG.PAGE_H - CFG_IMG.MARGIN * 2;
+        var fit = Math.min(boxW / iw, boxH / ih);
+        var fitW = iw * fit, fitH = ih * fit;
+
+        var dpi = Math.min(opt.dpi, CFG_IMG.DPI_MAX);
+        var targetW = fitW / 72 * dpi;
+        var targetH = fitH / 72 * dpi;
+        var shrink = Math.min(1, iw / targetW, ih / targetH);   // 원본보다 키우지 않는다
+        var cw = Math.max(1, Math.min(CFG_IMG.MAX_PX_W, Math.round(targetW * shrink)));
+        var ch = Math.max(1, Math.min(CFG_IMG.MAX_PX_H, Math.round(targetH * shrink)));
+
+        var canvas = document.createElement('canvas');
+        canvas.width = cw; canvas.height = ch;
+        var ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('canvas');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, cw, ch);
+        if ('imageSmoothingEnabled' in ctx) ctx.imageSmoothingEnabled = true;
+        if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img.source, 0, 0, cw, ch);
+
+        return canvasToJpegBytes(canvas, opt.q).then(function (bytes) {
+          var comps = jpegComponents(bytes);
+          return {
+            bytes: bytes, w: cw, h: ch,
+            gray: comps === 1,
+            drawW: fitW, drawH: fitH,
+            pageW: CFG_IMG.PAGE_W, pageH: CFG_IMG.PAGE_H,
+            x: (CFG_IMG.PAGE_W - fitW) / 2,
+            y: (CFG_IMG.PAGE_H - fitH) / 2
+          };
+        });
+      } finally {
+        if (release) release();
+      }
+    });
+  }
+
+  function buildImagePdf(files, opt, onProgress) {
+    var pages = [];
+    var i = 0;
+    function step() {
+      if (i >= files.length) return Promise.resolve();
+      var at = i;
+      return imageFileToPage(files[at], opt).then(function (page) {
+        pages.push(page);
+        i++;
+        if (onProgress) onProgress(i, files.length);
+        return step();
+      }, function () {
+        throw new Error((at + 1) + '번째 사진을 열지 못했습니다. JPG·PNG·WebP·GIF·BMP로 바꿔 다시 시도해 주세요.');
+      });
+    }
+    return step().then(function () {
+      var blob = buildJpegPdf(pages);
+      var name = '사진_' + files.length + '장.pdf';
+      var file = null;
+      try { file = new File([blob], name, { type: 'application/pdf' }); }
+      catch (e) { file = blob; }
+      if (!file.name) { try { file.name = name; } catch (e2) {} }
+      return { file: file, blob: blob, pages: pages.length };
+    });
+  }
+
+  /** 30 MB를 넘으면 품질·해상도를 낮춰 다시 묶는다. */
+  function convertFilesToPdf(files, onProgress) {
+    var passes = [
+      { dpi: CFG_IMG.DPI_MAX, q: CFG_IMG.QUALITY },
+      { dpi: 200, q: 0.78 },
+      { dpi: 150, q: 0.68 },
+      { dpi: 110, q: 0.60 }
+    ];
+    var i = 0;
+    function attempt() {
+      return buildImagePdf(files, passes[i], onProgress).then(function (out) {
+        if (out.blob.size <= CFG.MAX_BYTES) return out;
+        if (i + 1 < passes.length) { i++; return attempt(); }
+        throw new Error('사진을 PDF로 바꾸면 ' + fmtBytes(out.blob.size) + '라 30 MB를 넘습니다. 장수를 줄이거나 나눠서 보내 주세요.');
+      });
+    }
+    return attempt();
+  }
+
+  function startImageConversion(files) {
+    if (files.length > CFG_IMG.MAX_IMAGES) {
+      alertSheet('사진이 너무 많습니다', '한 번에 ' + CFG_IMG.MAX_IMAGES + '장까지 A4 PDF로 바꿀 수 있습니다. 나눠서 보내 주세요.', 'danger');
+      return;
+    }
+    var seq = ++st.imgSeq;
+    st.converting = true;
+    st.file = null; st.fileSha = null; st.pageCount = null; st.pageSource = null; st.jobId = null;
+    st.imgCount = 0;
+
+    $('fileMeta').hidden = false;
+    $('fileIco').textContent = 'IMG';
+    $('fileName').textContent = '사진 ' + files.length + '장';
+    $('fileSub').textContent = 'A4 PDF로 바꾸는 중… 0/' + files.length;
+    $('imgNote').hidden = true;
+    updatePlanCard();
+
+    convertFilesToPdf(files, function (done, total) {
+      if (seq !== st.imgSeq) return;
+      $('fileSub').textContent = 'A4 PDF로 바꾸는 중… ' + done + '/' + total;
+    }).then(function (out) {
+      if (seq !== st.imgSeq) return;
+      st.converting = false;
+      st.file = out.file;
+      st.pageCount = out.pages;
+      st.pageSource = 'image';
+      st.imgCount = out.pages;
+      $('fileIco').textContent = 'PDF';
+      $('fileName').textContent = out.file.name;
+      $('fileSub').textContent = '이미지 ' + out.pages + '장 → A4 PDF 자동 변환됨 (총 ' + fmt(out.pages) + '쪽 · ' + fmtBytes(out.blob.size) + ')';
+      $('imgNote').hidden = false;
+      setPreset(st.preset);
+      updatePlanCard();
+      return out.file.arrayBuffer().then(function (buf) { return sha256Hex(buf); }).then(function (h) {
+        if (seq !== st.imgSeq) return;
+        st.fileSha = h;
+        updatePlanCard();
+      });
+    }).catch(function (err) {
+      if (seq !== st.imgSeq) return;
+      st.converting = false;
+      clearFile();
+      alertSheet('사진을 PDF로 바꾸지 못했습니다',
+        (err && err.message) ? err.message : '사진을 읽지 못했습니다. JPG·PNG로 바꿔 다시 시도해 주세요.', 'danger');
+    });
   }
 
   /* =========================================================
@@ -1332,7 +1687,15 @@
     $('planPages').textContent = st.file
       ? (plan.unknown ? '쪽수 확인 중' : fmt(plan.selected) + '쪽')
       : '파일 없음';
-    noteEl.textContent = st.file ? optionSummary() : 'PDF를 고르면 장수를 계산해 드립니다.';
+    noteEl.textContent = st.file ? optionSummary() : 'PDF나 사진을 고르면 장수를 계산해 드립니다.';
+
+    if (st.converting) {
+      $('planPages').textContent = '변환 중';
+      totalEl.textContent = 'A4 PDF로 변환 중';
+      noteEl.textContent = '사진을 이 기기 안에서만 A4 PDF로 바꾸는 중입니다.';
+      btn.disabled = true;
+      return;
+    }
 
     if (!st.file) {
       totalEl.textContent = '–';
@@ -1968,8 +2331,9 @@
 
     $('fileInput').addEventListener('change', onFileChange);
     $('fileRemove').addEventListener('click', clearFile);
+    $('imgReselect').addEventListener('click', function () { $('fileInput').click(); });
 
-    // 드래그 앤 드롭
+    // 드래그 앤 드롭 (PDF 1개 또는 사진 여러 장)
     var dz = $('dropZone');
     ['dragenter', 'dragover'].forEach(function (ev) {
       dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.add('drag'); });
@@ -1980,8 +2344,7 @@
     dz.addEventListener('drop', function (e) {
       e.preventDefault();
       dz.classList.remove('drag');
-      var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (f) acceptFile(f);
+      handleFileList(e.dataTransfer && e.dataTransfer.files);
     });
     dz.addEventListener('keydown', function (e) {
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('fileInput').click(); }
@@ -2172,7 +2535,10 @@
     parseRange: parseRange,
     optionSummary: optionSummary,
     pinValid: pinValid,
-    fmt: fmt
+    fmt: fmt,
+    cfgImg: CFG_IMG,
+    buildPdf: buildJpegPdf,
+    classifyFile: classifyFile
   };
 })();
 </script>
