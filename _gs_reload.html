@@ -1,0 +1,2901 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow">
+<title>gs reload</title>
+<style>html,body{margin:0;height:100%}textarea{width:100%;height:100%;box-sizing:border-box;font:12px/1.35 monospace}</style>
+</head><body><textarea id="code" readonly>/**
+ * 가족 공용 프린터 — Google Apps Script 웹앱 서버 (1단계)
+ * -----------------------------------------------------------------
+ * 기획서 `가족-공용-프린트-미니앱-기획서-0.3.md` 의 GAS 접수 API +
+ * PrintQueue 버스(`jobs` / `control` / `status`) 골격을 구현한다.
+ *
+ * 1단계 범위
+ *   - 화면(doGet) / 접수 API(api_handle) / PIN·기기 토큰 인증
+ *     · PIN 정책: 영문(대소문자)·숫자·기호 = ASCII 인쇄 가능 0x21~0x7E, 6~30자리(공백 불가)
+ *     · PIN 저장: AES-256-CBC + PKCS7 + HMAC-SHA256(Encrypt-then-MAC) — `PIN_ENC`/`ADMIN_PIN_ENC`
+ *   - PDF 청크 수신(4 MB) → `jobs/{job_id}/` 적재 → `.ready` 매니페스트
+ *   - `status` 폴더 조회(데몬이 쓴 `status.json` 우선, 없으면 GAS 폴백 집계)
+ *   - `control/{job_id}.json`(취소) / `control/{job_id}.resume.json`(수동 양면 계속)
+ *   - 총 출력 장수 상한(30장 즉시 / 31~100장 확인 / 101장 이상 차단)
+ *   - 점진 지연 인증, 레이트 리밋, LockService fail-closed, 만료 정리 트리거
+ *   - Word(.doc/.docx) → PDF 변환(convert_doc, Drive API) — 접수 전 변환이라 접수 경로는 그대로
+ *
+ * 1단계 범위 밖 (별도: 리브·제나 N100 데몬)
+ *   - 실제 인쇄(lp), 홀수/짝수 쪽 분리, 프리플라이트 최종 장수 강제
+ *   - `status.json` / `heartbeat.json` 작성 (작성자는 N100 단독)
+ *
+ * 단일 진실 원천: 작업 폴더 하나. `JOBS.json` 같은 이중 인덱스는 만들지 않는다.
+ */
+
+var TZ = 'Asia/Seoul';
+var VERSION = '0.4.0-doc';
+
+var CFG = {
+  SCHEMA_JOB: 'print-job/0.3',
+  SCHEMA_READY: 'ready/0.3',
+  SCHEMA_CONTROL: 'control/0.3',
+  CLIENT: 'print-web/0.3',
+
+  CHUNK_BYTES: 4194304,             // 4 MB
+  MAX_FILE_BYTES: 31457280,         // 접수 상한 30 MB (원본 바이트)
+  MAX_CHUNK_COUNT: 8,               // ceil(30MB / 4MB)
+  MAX_CHUNK_CHARS: 6291456,         // base64 1건 상한 6 MB(문자)
+  MAX_SHEETS_PER_JOB: 100,          // 101장 이상 접수 차단
+  SHEET_CONFIRM_FROM: 31,           // 31장 이상 확인 필요
+  COLOR_CONFIRM_FROM: 15,           // 컬러 15장 초과 시 추가 확인
+  MAX_COPIES: 20,
+  MAX_PAGES_SELECTED: 300,          // 선택 페이지 상한
+  MAX_PAGE_COUNT: 5000,             // 신고된 PDF 총 쪽수 상한(넘으면 접수 차단)
+
+  TOKEN_DAYS: 30,
+  TOKEN_WARN_DAYS: 7,
+  JOB_EXPIRE_HOURS: 24,             // 보류/만료 기준
+  DUP_WINDOW_MIN: 10,               // 같은 해시 중복 경고 구간
+
+  HOURLY_JOBS: 12,
+  DAILY_JOBS: 40,
+  DAILY_SHEETS: 200,
+  MAX_QUEUED: 5,
+  MAX_UPLOADS: 3,
+
+  LOCK_MS: 30000,
+  CHUNK_LOCK_MS: 15000,
+  STATUS_CACHE_SEC: 8,
+  DUPLEX_WAIT_EXPIRE_MIN: 30,       // waiting_duplex_flip 자동 만료(화면 안내와 동일 30분)
+  UNFINISHED_KEEP_MIN: 60,          // `.ready` 없는 작업: 마지막 청크 후 1시간
+  READY_KEEP_HOURS: 168,            // 1단계 폴백 정리(데몬 가동 전) — 데몬 장기 중단을 견디게 7일
+
+  README_FILE: 'README.txt',
+
+  // Word(.doc/.docx) → PDF 변환 (convert_doc)
+  DOC_MAX_BYTES: 20971520,          // 변환 입력 상한 20 MB
+  DOC_MAX_CHUNKS: 6,                // ceil(20MB / 4MB) = 5 → 여유 1
+  DOC_CONVERT_PER_HOUR: 20,         // 기기당 시간당 변환 횟수
+  DOC_TMP_KEEP_MIN: 120             // convert_tmp 임시 폴더 정리 기준(분)
+};
+
+/** Word 문서 MIME — 화면이 보내는 mime 과 확장자를 함께 본다. */
+var DOC_MIME = {
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+};
+var GDOC_MIME = 'application/vnd.google-apps.document';
+
+var DEFAULT_FOLDERS = {
+  root: '1zR0facOtyjT6u7BVMYAA5iWW2QZn7ZeI',
+  jobs: '1GGPmrQmWBrcKJyvB9nIxTvemyk6vpChT',
+  processing: '1T119ZQsSCET7vWDzGIokiulgJaM-Eatk',
+  control: '1vEY597zCjiRTe2b8CqSgOH9jwG5gI1vK',
+  status: '1HwhA0nkYOLaBOmG5P-LHLpYX74f0iNTd'
+};
+
+/* =====================================================================
+ * 0. 입구 — doGet / doPost / google.script.run
+ * ===================================================================== */
+
+function doGet(e) {
+  var svc = HtmlService.createHtmlOutputFromFile('index');
+  svc.setTitle('가족 프린터');
+  svc.addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover');
+  svc.setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+  return svc;
+}
+
+/** 향후 GitHub Pages 전환용. 0.3 화면은 google.script.run 만 쓴다. */
+function doPost(e) {
+  var res;
+  try {
+    var body = (e &amp;&amp; e.postData &amp;&amp; e.postData.contents) || '{}';
+    res = api_handle(JSON.parse(body));
+  } catch (err) {
+    res = err_('bad_request', '요청을 읽지 못했습니다.');
+  }
+  return ContentService.createTextOutput(JSON.stringify(res))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+/**
+ * 모든 입구(google.script.run / doPost)가 공유하는 단일 코어.
+ * 반환은 항상 {ok, code, message, data}.
+ */
+function api_handle(payload) {
+  try {
+    payload = payload || {};
+    var action = String(payload.action || '');
+
+    // 2.4.3-1 본문 크기 상한 (base64 디코딩 전, 문자 길이 기준)
+    if (payload.data &amp;&amp; String(payload.data).length &gt; CFG.MAX_CHUNK_CHARS) {
+      return err_('too_large', '한 번에 보낼 수 있는 크기를 넘었습니다. 다시 시도해 주세요.');
+    }
+
+    switch (action) {
+      case 'ping':     return ok_({ version: VERSION, time: nowIso_(), schema: CFG.SCHEMA_JOB }, 'pong');
+      case 'register': return actionRegister_(payload);
+      case 'begin':    return actionBegin_(payload);
+      case 'chunk':    return actionChunk_(payload);
+      case 'finish':   return actionFinish_(payload);
+      case 'status':   return actionStatus_(payload);
+      case 'cancel':   return actionCancel_(payload);
+      case 'resume_duplex': return actionResumeDuplex_(payload);
+      case 'convert_doc': return actionConvertDoc_(payload);
+      case 'admin':    return actionAdmin_(payload);
+      default:
+        return err_('bad_request', '알 수 없는 요청입니다.');
+    }
+  } catch (err) {
+    console.error('api_handle: ' + (err &amp;&amp; err.stack ? err.stack : err));
+    return err_('server_error', '서버에서 문제가 생겼습니다. 잠시 뒤에 다시 시도해 주세요.');
+  }
+}
+
+/* =====================================================================
+ * 1. 공통 유틸
+ * ===================================================================== */
+
+function ok_(data, message) {
+  return { ok: true, code: 'ok', message: message || '', data: data || {} };
+}
+
+function err_(code, message, data) {
+  return { ok: false, code: code, message: message || '', data: data || {} };
+}
+
+function props_() {
+  return PropertiesService.getScriptProperties();
+}
+
+function prop_(key) {
+  var v = props_().getProperty(key);
+  return v === null ? '' : v;
+}
+
+function setProp_(key, value) {
+  props_().setProperty(key, String(value));
+}
+
+function delProp_(key) {
+  try { props_().deleteProperty(key); } catch (e) {}
+}
+
+function nowIso_() { return isoKst_(new Date()); }
+
+function isoKst_(d) {
+  return Utilities.formatDate(d, TZ, "yyyy-MM-dd'T'HH:mm:ss") + '+09:00';
+}
+
+function ymd_(d) { return Utilities.formatDate(d, TZ, 'yyyyMMdd'); }
+function ymdh_(d) { return Utilities.formatDate(d, TZ, 'yyyyMMddHH'); }
+
+function parseTime_(s) {
+  if (!s) return 0;
+  var t = new Date(String(s)).getTime();
+  return isNaN(t) ? 0 : t;
+}
+
+function minutesSince_(s) {
+  var t = parseTime_(s);
+  if (!t) return Infinity;
+  return (Date.now() - t) / 60000;
+}
+
+function hexFromBytes_(bytes) {
+  var out = '';
+  for (var i = 0; i &lt; bytes.length; i++) {
+    var b = bytes[i] &lt; 0 ? bytes[i] + 256 : bytes[i];
+    out += (b &lt; 16 ? '0' : '') + b.toString(16);
+  }
+  return out;
+}
+
+function sha256HexText_(text) {
+  return hexFromBytes_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(text), Utilities.Charset.UTF_8));
+}
+
+function sha256HexBytes_(bytes) {
+  return hexFromBytes_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes));
+}
+
+function hmacHex_(secret, message) {
+  return hexFromBytes_(Utilities.computeHmacSha256Signature(String(message), String(secret), Utilities.Charset.UTF_8));
+}
+
+/** 길이·내용을 노출하지 않는 비교 */
+function safeEqual_(a, b) {
+  a = String(a || '');
+  b = String(b || '');
+  if (a.length !== b.length) return false;
+  var r = 0;
+  for (var i = 0; i &lt; a.length; i++) r |= (a.charCodeAt(i) ^ b.charCodeAt(i));
+  return r === 0;
+}
+
+function newUuid_() { return Utilities.getUuid(); }
+
+function isUuidV4_(s) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(s || ''));
+}
+
+function randomToken_() {
+  // UUID v4 3개를 이어 해시 → 32바이트 엔트로피(122비트×3)
+  return sha256HexText_(Utilities.getUuid() + '|' + Utilities.getUuid() + '|' + Utilities.getUuid());
+}
+
+function isHex64_(s) { return /^[0-9a-f]{64}$/i.test(String(s || '')); }
+
+function clampInt_(v, min, max, dflt) {
+  var n = parseInt(v, 10);
+  if (isNaN(n)) return dflt;
+  if (n &lt; min) return min;
+  if (n &gt; max) return max;
+  return n;
+}
+
+function pad3_(n) {
+  var s = String(n);
+  while (s.length &lt; 3) s = '0' + s;
+  return s;
+}
+
+function label_(v, dflt, maxLen) {
+  var s = String(v === null || v === undefined ? '' : v);
+  s = s.replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
+  if (!s) s = dflt;
+  if (s.length &gt; (maxLen || 20)) s = s.substring(0, maxLen || 20);
+  return s;
+}
+
+function safeFilename_(v) {
+  var s = String(v === null || v === undefined ? '' : v);
+  s = s.replace(/[\u0000-\u001f\u007f]/g, '');
+  s = s.replace(/[\/\\]/g, '_');
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s) s = 'document.pdf';
+  if (s.length &gt; 120) {
+    var dot = s.lastIndexOf('.');
+    var ext = dot &gt; 0 ? s.substring(dot) : '';
+    s = s.substring(0, 120 - ext.length) + ext;
+  }
+  return s;
+}
+
+function shortFilename_(name) {
+  var s = String(name || '');
+  var dot = s.lastIndexOf('.');
+  var base = dot &gt; 0 ? s.substring(0, dot) : s;
+  var ext = dot &gt; 0 ? s.substring(dot) : '';
+  if (base.length &lt;= 6) return s;
+  return base.substring(0, 6) + '…' + ext;
+}
+
+/* =====================================================================
+ * 1-b. PIN 정책 (영문·숫자·기호 6~30자리)
+ * ===================================================================== */
+
+var PIN_MIN_LEN = 6;
+var PIN_MAX_LEN = 30;
+
+/** ASCII 인쇄 가능 문자(0x21~0x7E = 영문 대소문자·숫자·기호), 공백 불가, 6~30자리 */
+var PIN_PATTERN = /^[\x21-\x7E]{6,30}$/;
+
+/** 유효한 PIN 이면 true. 앞뒤 공백·제어문자·한글·이모지·31자 이상은 거부한다. */
+function isValidPin_(value) {
+  return PIN_PATTERN.test(String(value === null || value === undefined ? '' : value));
+}
+
+/* =====================================================================
+ * 1-c. PIN 암호화 — AES-256-CBC + PKCS7 + HMAC-SHA256 (Encrypt-then-MAC)
+ * ---------------------------------------------------------------------
+ * GAS 에는 AES 가 없으므로 FIPS-197 블록 암호를 순수 JS 로 구현한다.
+ *   · 키: `PIN_AES_KEY`(64자 hex = 256비트). AES 키와 MAC 키는 SHA-256 으로 분리 유도.
+ *   · IV: 16바이트 랜덤(UUID 4개 → SHA-256).
+ *   · 저장 형식: `aes256cbc.v1:&lt;iv hex 32&gt;:&lt;ct hex&gt;:&lt;tag hex 64&gt;`
+ *   · 복호화는 태그를 먼저 상수시간 비교(safeEqual_)하고, 실패하면 예외를 던진다.
+ * ===================================================================== */
+
+var AES_ENV_VERSION = 'aes256cbc.v1';
+var AES_LABEL_ENC = 'print/pin/enc/v1';
+var AES_LABEL_MAC = 'print/pin/mac/v1';
+var AES_ROUNDS = 14;                 // AES-256
+
+function bytesFromHex_(hex) {
+  var s = String(hex === null || hex === undefined ? '' : hex);
+  if (s.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(s)) throw new Error('hex 형식이 아닙니다.');
+  var out = [];
+  for (var i = 0; i &lt; s.length; i += 2) out.push(parseInt(s.substring(i, i + 2), 16));
+  return out;
+}
+
+/** UTF-8 인코딩(문자열 → 바이트 0~255). PIN 은 ASCII 이지만 형식 일반성을 위해 둔다. */
+function utf8Encode_(text) {
+  var s = String(text === null || text === undefined ? '' : text);
+  var out = [];
+  for (var i = 0; i &lt; s.length; i++) {
+    var c = s.charCodeAt(i);
+    if (c &lt; 0x80) {
+      out.push(c);
+    } else if (c &lt; 0x800) {
+      out.push(0xc0 | (c &gt;&gt; 6), 0x80 | (c &amp; 63));
+    } else if (c &gt;= 0xd800 &amp;&amp; c &lt;= 0xdbff) {
+      var c2 = s.charCodeAt(++i);
+      var cp = 0x10000 + ((c - 0xd800) &lt;&lt; 10) + (c2 - 0xdc00);
+      out.push(0xf0 | (cp &gt;&gt; 18), 0x80 | ((cp &gt;&gt; 12) &amp; 63), 0x80 | ((cp &gt;&gt; 6) &amp; 63), 0x80 | (cp &amp; 63));
+    } else {
+      out.push(0xe0 | (c &gt;&gt; 12), 0x80 | ((c &gt;&gt; 6) &amp; 63), 0x80 | (c &amp; 63));
+    }
+  }
+  return out;
+}
+
+/** UTF-8 디코딩(바이트 → 문자열). 잘못된 바이트열은 예외. */
+function utf8Decode_(bytes) {
+  var out = '';
+  var i = 0;
+  while (i &lt; bytes.length) {
+    var b = bytes[i] &amp; 255;
+    var cp, need;
+    if (b &lt; 0x80) { cp = b; need = 0; }
+    else if (b &gt;= 0xc2 &amp;&amp; b &lt;= 0xdf) { cp = b &amp; 0x1f; need = 1; }
+    else if (b &gt;= 0xe0 &amp;&amp; b &lt;= 0xef) { cp = b &amp; 0x0f; need = 2; }
+    else if (b &gt;= 0xf0 &amp;&amp; b &lt;= 0xf4) { cp = b &amp; 0x07; need = 3; }
+    else throw new Error('UTF-8 바이트가 올바르지 않습니다.');
+    if (i + need &gt;= bytes.length) throw new Error('UTF-8 바이트가 잘렸습니다.');
+    for (var k = 1; k &lt;= need; k++) {
+      var cb = bytes[i + k] &amp; 255;
+      if ((cb &amp; 0xc0) !== 0x80) throw new Error('UTF-8 바이트가 올바르지 않습니다.');
+      cp = (cp &lt;&lt; 6) | (cb &amp; 63);
+    }
+    i += need + 1;
+    if (cp &gt; 0xffff) {
+      cp -= 0x10000;
+      out += String.fromCharCode(0xd800 + (cp &gt;&gt; 10), 0xdc00 + (cp &amp; 0x3ff));
+    } else {
+      out += String.fromCharCode(cp);
+    }
+  }
+  return out;
+}
+
+/** GF(2^8) 곱셈 (AES 다항식 0x11b) */
+function aesGmul_(a, b) {
+  a &amp;= 0xff;
+  b &amp;= 0xff;
+  var p = 0;
+  for (var i = 0; i &lt; 8; i++) {
+    if (b &amp; 1) p ^= a;
+    var hi = a &amp; 0x80;
+    a = (a &lt;&lt; 1) &amp; 0xff;
+    if (hi) a ^= 0x1b;
+    b &gt;&gt;= 1;
+  }
+  return p &amp; 0xff;
+}
+
+var __aesTables = null;
+
+/** S-box·역 S-box 를 GF 역원 + 아핀 변환으로 만들어 캐시한다(상수 표 오타 방지). */
+function aesTables_() {
+  if (__aesTables) return __aesTables;
+  var sbox = new Array(256);
+  var rsbox = new Array(256);
+  for (var x = 0; x &lt; 256; x++) {
+    var inv = 0;
+    if (x !== 0) {
+      for (var y = 1; y &lt; 256; y++) {
+        if (aesGmul_(x, y) === 1) { inv = y; break; }
+      }
+    }
+    var s = inv;
+    var r1 = ((s &lt;&lt; 1) | (s &gt;&gt; 7)) &amp; 0xff;
+    var r2 = ((s &lt;&lt; 2) | (s &gt;&gt; 6)) &amp; 0xff;
+    var r3 = ((s &lt;&lt; 3) | (s &gt;&gt; 5)) &amp; 0xff;
+    var r4 = ((s &lt;&lt; 4) | (s &gt;&gt; 4)) &amp; 0xff;
+    var b = (s ^ r1 ^ r2 ^ r3 ^ r4 ^ 0x63) &amp; 0xff;
+    sbox[x] = b;
+    rsbox[b] = x;
+  }
+  __aesTables = { sbox: sbox, rsbox: rsbox };
+  return __aesTables;
+}
+
+var AES_RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+
+/** AES-256 키 확장 → 라운드 키 15개(각 16바이트, 상태 배열과 같은 순서) */
+function aesRoundKeys_(keyBytes) {
+  if (!keyBytes || keyBytes.length !== 32) throw new Error('AES-256 키는 32바이트여야 합니다.');
+  var sbox = aesTables_().sbox;
+  var nk = 8;
+  var words = 4 * (AES_ROUNDS + 1);
+  var w = new Array(words);
+  var i;
+  for (i = 0; i &lt; nk; i++) {
+    w[i] = (((keyBytes[4 * i] &amp; 255) &lt;&lt; 24) | ((keyBytes[4 * i + 1] &amp; 255) &lt;&lt; 16) |
+            ((keyBytes[4 * i + 2] &amp; 255) &lt;&lt; 8) | (keyBytes[4 * i + 3] &amp; 255)) &gt;&gt;&gt; 0;
+  }
+  for (i = nk; i &lt; words; i++) {
+    var prev = w[i - 1];
+    if (i % nk === 0) {
+      var rot = ((prev &lt;&lt; 8) | (prev &gt;&gt;&gt; 24)) &gt;&gt;&gt; 0;
+      var sub = ((sbox[(rot &gt;&gt;&gt; 24) &amp; 255] &lt;&lt; 24) | (sbox[(rot &gt;&gt;&gt; 16) &amp; 255] &lt;&lt; 16) |
+                 (sbox[(rot &gt;&gt;&gt; 8) &amp; 255] &lt;&lt; 8) | sbox[rot &amp; 255]) &gt;&gt;&gt; 0;
+      prev = (sub ^ ((AES_RCON[(i / nk) - 1] &amp; 255) &lt;&lt; 24)) &gt;&gt;&gt; 0;
+    } else if (i % nk === 4) {
+      prev = ((sbox[(prev &gt;&gt;&gt; 24) &amp; 255] &lt;&lt; 24) | (sbox[(prev &gt;&gt;&gt; 16) &amp; 255] &lt;&lt; 16) |
+              (sbox[(prev &gt;&gt;&gt; 8) &amp; 255] &lt;&lt; 8) | sbox[prev &amp; 255]) &gt;&gt;&gt; 0;
+    }
+    w[i] = (w[i - nk] ^ prev) &gt;&gt;&gt; 0;
+  }
+  var rk = [];
+  for (var r = 0; r &lt;= AES_ROUNDS; r++) {
+    var bytes = [];
+    for (var c = 0; c &lt; 4; c++) {
+      var word = w[4 * r + c];
+      bytes.push((word &gt;&gt;&gt; 24) &amp; 255, (word &gt;&gt;&gt; 16) &amp; 255, (word &gt;&gt;&gt; 8) &amp; 255, word &amp; 255);
+    }
+    rk.push(bytes);
+  }
+  return rk;
+}
+
+function aesAddRoundKey_(s, rk) {
+  for (var i = 0; i &lt; 16; i++) s[i] = (s[i] ^ rk[i]) &amp; 255;
+}
+
+function aesMixColumns_(s) {
+  for (var c = 0; c &lt; 4; c++) {
+    var j = 4 * c;
+    var a0 = s[j], a1 = s[j + 1], a2 = s[j + 2], a3 = s[j + 3];
+    s[j]     = aesGmul_(a0, 2) ^ aesGmul_(a1, 3) ^ a2 ^ a3;
+    s[j + 1] = a0 ^ aesGmul_(a1, 2) ^ aesGmul_(a2, 3) ^ a3;
+    s[j + 2] = a0 ^ a1 ^ aesGmul_(a2, 2) ^ aesGmul_(a3, 3);
+    s[j + 3] = aesGmul_(a0, 3) ^ a1 ^ a2 ^ aesGmul_(a3, 2);
+  }
+}
+
+function aesInvMixColumns_(s) {
+  for (var c = 0; c &lt; 4; c++) {
+    var j = 4 * c;
+    var a0 = s[j], a1 = s[j + 1], a2 = s[j + 2], a3 = s[j + 3];
+    s[j]     = aesGmul_(a0, 14) ^ aesGmul_(a1, 11) ^ aesGmul_(a2, 13) ^ aesGmul_(a3, 9);
+    s[j + 1] = aesGmul_(a0, 9) ^ aesGmul_(a1, 14) ^ aesGmul_(a2, 11) ^ aesGmul_(a3, 13);
+    s[j + 2] = aesGmul_(a0, 13) ^ aesGmul_(a1, 9) ^ aesGmul_(a2, 14) ^ aesGmul_(a3, 11);
+    s[j + 3] = aesGmul_(a0, 11) ^ aesGmul_(a1, 13) ^ aesGmul_(a2, 9) ^ aesGmul_(a3, 14);
+  }
+}
+
+/** 상태 배열 순서: s[r + 4c] (r=행, c=열) — 입력 바이트와 같은 순서라 AddRoundKey 가 그대로 맞는다. */
+function aesEncryptBlock_(rk, block) {
+  var sbox = aesTables_().sbox;
+  var s = block.slice(0);
+  var i, r, c, tmp;
+  aesAddRoundKey_(s, rk[0]);
+  for (var round = 1; round &lt;= AES_ROUNDS; round++) {
+    for (i = 0; i &lt; 16; i++) s[i] = sbox[s[i] &amp; 255];
+    tmp = s.slice(0);
+    for (r = 1; r &lt; 4; r++) {
+      for (c = 0; c &lt; 4; c++) s[r + 4 * c] = tmp[r + 4 * ((c + r) % 4)];
+    }
+    if (round !== AES_ROUNDS) aesMixColumns_(s);
+    aesAddRoundKey_(s, rk[round]);
+  }
+  return s;
+}
+
+function aesDecryptBlock_(rk, block) {
+  var rsbox = aesTables_().rsbox;
+  var s = block.slice(0);
+  var i, r, c, tmp;
+  aesAddRoundKey_(s, rk[AES_ROUNDS]);
+  for (var round = AES_ROUNDS - 1; round &gt;= 0; round--) {
+    tmp = s.slice(0);
+    for (r = 1; r &lt; 4; r++) {
+      for (c = 0; c &lt; 4; c++) s[r + 4 * c] = tmp[r + 4 * ((c - r + 4) % 4)];
+    }
+    for (i = 0; i &lt; 16; i++) s[i] = rsbox[s[i] &amp; 255];
+    aesAddRoundKey_(s, rk[round]);
+    if (round !== 0) aesInvMixColumns_(s);
+  }
+  return s;
+}
+
+/** CBC + PKCS7 암호화(패딩 항상 추가) */
+function aesCbcEncryptBytes_(rk, iv, plain) {
+  var pad = 16 - (plain.length % 16);
+  var buf = plain.slice(0);
+  for (var p = 0; p &lt; pad; p++) buf.push(pad);
+  var out = [];
+  var prev = iv.slice(0);
+  for (var i = 0; i &lt; buf.length; i += 16) {
+    var block = [];
+    var k;
+    for (k = 0; k &lt; 16; k++) block.push(buf[i + k] ^ prev[k]);
+    block = aesEncryptBlock_(rk, block);
+    for (k = 0; k &lt; 16; k++) {
+      prev[k] = block[k];
+      out.push(block[k]);
+    }
+  }
+  return out;
+}
+
+/** CBC + PKCS7 복호화(패딩 검증 실패는 예외) */
+function aesCbcDecryptBytes_(rk, iv, ct) {
+  if (!ct.length || ct.length % 16 !== 0) throw new Error('암호문 길이가 올바르지 않습니다.');
+  var out = [];
+  var prev = iv.slice(0);
+  for (var i = 0; i &lt; ct.length; i += 16) {
+    var block = ct.slice(i, i + 16);
+    var dec = aesDecryptBlock_(rk, block);
+    for (var k = 0; k &lt; 16; k++) out.push((dec[k] ^ prev[k]) &amp; 255);
+    prev = block;
+  }
+  var pad = out[out.length - 1];
+  if (pad &lt; 1 || pad &gt; 16 || out.length &lt; pad) throw new Error('패딩이 올바르지 않습니다.');
+  for (var q = out.length - pad; q &lt; out.length; q++) {
+    if (out[q] !== pad) throw new Error('패딩이 올바르지 않습니다.');
+  }
+  return out.slice(0, out.length - pad);
+}
+
+/** 16바이트 랜덤 IV — GAS 에 난수원이 없어 UUID 4개(122비트×4)를 SHA-256 으로 접는다. */
+function aesRandomIv_() {
+  var seed = Utilities.getUuid() + '|' + Utilities.getUuid() + '|' + Utilities.getUuid() + '|' + Utilities.getUuid();
+  return bytesFromHex_(sha256HexText_(seed)).slice(0, 16);
+}
+
+/** 마스터 키(32바이트 hex) → AES 키·MAC 키 분리 유도 */
+function aesDeriveKeys_(keyHex) {
+  var master = bytesFromHex_(keyHex);
+  if (master.length !== 32) throw new Error('PIN_AES_KEY 는 32바이트(hex 64자)여야 합니다.');
+  return {
+    encKey: bytesFromHex_(sha256HexBytes_(toByteArray_(master.concat(utf8Encode_(AES_LABEL_ENC))))),
+    macKey: bytesFromHex_(sha256HexBytes_(toByteArray_(master.concat(utf8Encode_(AES_LABEL_MAC)))))
+  };
+}
+
+/**
+ * Apps Script 의 Byte[] 입력은 -128~127 관례가 있어 0~255 배열을 부호 있는 값으로 바꿔 넘긴다.
+ * (내부 계산은 항상 0~255 를 쓴다)
+ */
+function toByteArray_(bytes) {
+  var out = [];
+  for (var i = 0; i &lt; bytes.length; i++) {
+    var b = bytes[i] &amp; 255;
+    out.push(b &gt; 127 ? b - 256 : b);
+  }
+  return out;
+}
+
+/** Encrypt-then-MAC 태그 = HMAC-SHA256(macKey, iv ‖ ciphertext) */
+function aesTag_(macKey, iv, ct) {
+  return hexFromBytes_(Utilities.computeHmacSha256Signature(toByteArray_(iv.concat(ct)), toByteArray_(macKey)));
+}
+
+/**
+ * AES-256-CBC(+PKCS7) 암호화 후 HMAC-SHA256 태그를 붙여 한 문자열로 돌려준다.
+ * `ivHex` 는 시험·검증용 고정 IV(없으면 랜덤 16바이트).
+ */
+function aes256Encrypt_(plainText, keyHex, ivHex) {
+  var keys = aesDeriveKeys_(keyHex);
+  var iv;
+  if (ivHex) {
+    iv = bytesFromHex_(ivHex);
+    if (iv.length !== 16) throw new Error('IV 는 16바이트여야 합니다.');
+  } else {
+    iv = aesRandomIv_();
+  }
+  var ct = aesCbcEncryptBytes_(aesRoundKeys_(keys.encKey), iv, utf8Encode_(plainText));
+  return AES_ENV_VERSION + ':' + hexFromBytes_(iv) + ':' + hexFromBytes_(ct) + ':' + aesTag_(keys.macKey, iv, ct);
+}
+
+/** aes256Encrypt_ 의 역방향. 형식 오류·태그 불일치·패딩 오류는 모두 예외로 알린다. */
+function aes256Decrypt_(envelope, keyHex) {
+  var parts = String(envelope === null || envelope === undefined ? '' : envelope).split(':');
+  if (parts.length !== 4 || parts[0] !== AES_ENV_VERSION) throw new Error('암호문 형식이 아닙니다.');
+  var keys = aesDeriveKeys_(keyHex);
+  var iv = bytesFromHex_(parts[1]);
+  var ct = bytesFromHex_(parts[2]);
+  if (iv.length !== 16) throw new Error('IV 길이가 올바르지 않습니다.');
+  if (!safeEqual_(aesTag_(keys.macKey, iv, ct), parts[3])) throw new Error('암호문이 변조되었습니다.');
+  return utf8Decode_(aesCbcDecryptBytes_(aesRoundKeys_(keys.encKey), iv, ct));
+}
+
+/** 저장된 PIN(`PIN_ENC`/`ADMIN_PIN_ENC`)과 제출 PIN 을 비교한다. 없거나 깨졌으면 null. */
+function pinMatchesStored_(encKeyName, keyName, submitted) {
+  var stored = prop_(encKeyName);
+  var master = prop_(keyName);
+  if (!stored || !master) return null;
+  try {
+    return safeEqual_(aes256Decrypt_(stored, master), submitted);
+  } catch (e) {
+    console.error(encKeyName + ' 복호화 실패: ' + (e &amp;&amp; e.message ? e.message : e));
+    return null;
+  }
+}
+
+/* =====================================================================
+ * 2. 잠금 (4.4 — fail-closed)
+ * ===================================================================== */
+
+function withLock_(fn, timeoutMs) {
+  var lock = LockService.getScriptLock();
+  var got = false;
+  try {
+    got = lock.tryLock(timeoutMs || CFG.LOCK_MS);
+  } catch (e) {
+    got = false;
+  }
+  if (!got) {
+    return err_('server_busy', '잠시 뒤에 다시 시도해 주세요.');
+  }
+  try {
+    return fn();
+  } finally {
+    try { lock.releaseLock(); } catch (e2) {}
+  }
+}
+
+/* =====================================================================
+ * 3. Drive 경로
+ * ===================================================================== */
+
+var __folderCache = {};
+
+function getFolder_(key) {
+  if (__folderCache[key]) return __folderCache[key];
+  var id = prop_('FOLDER_ID_' + key.toUpperCase()) || DEFAULT_FOLDERS[key];
+  var f = DriveApp.getFolderById(id);
+  __folderCache[key] = f;
+  return f;
+}
+
+function findChildFolder_(parent, name) {
+  var it = parent.getFoldersByName(name);
+  return it.hasNext() ? it.next() : null;
+}
+
+function findChildFile_(parent, name) {
+  var it = parent.getFilesByName(name);
+  return it.hasNext() ? it.next() : null;
+}
+
+function readJson_(file) {
+  if (!file) return null;
+  try {
+    return JSON.parse(file.getBlob().getDataAsString('UTF-8'));
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * 동명 파일이 있으면 ID를 유지한 채 내용만 갱신한다(5.3 — 매니페스트 ID 안정성).
+ * 잠금 안에서만 호출한다.
+ */
+function writeTextFile_(folder, name, text, mime) {
+  var existing = findChildFile_(folder, name);
+  if (existing) {
+    existing.setContent(String(text));
+    return existing;
+  }
+  return folder.createFile(name, String(text), mime || MimeType.PLAIN_TEXT);
+}
+
+function writeJsonFile_(folder, name, obj) {
+  return writeTextFile_(folder, name, JSON.stringify(obj, null, 2), MimeType.PLAIN_TEXT);
+}
+
+function listJobFolders_(folder, limit) {
+  var it = folder.getFolders();
+  var out = [];
+  var n = 0;
+  while (it.hasNext() &amp;&amp; n &lt; (limit || 40)) {
+    out.push(it.next());
+    n++;
+  }
+  return out;
+}
+
+function jobFolderAnywhere_(jobId) {
+  var keys = ['jobs', 'processing'];
+  for (var i = 0; i &lt; keys.length; i++) {
+    var f = findChildFolder_(getFolder_(keys[i]), jobId);
+    if (f) return { folder: f, location: keys[i] };
+  }
+  return null;
+}
+
+/* =====================================================================
+ * 4. 인증 (4.1 — PIN AES-256 저장 + 기기 토큰 30일)
+ * ===================================================================== */
+
+function delaySecondsFor_(failCount) {
+  if (failCount &lt;= 2) return 5;
+  if (failCount &lt;= 4) return 15;
+  if (failCount &lt;= 6) return 60;
+  return 300;
+}
+
+/** 아직 대기 중이면 남은 초를 돌려준다(0이면 통과). */
+function authBlockRemaining_(key) {
+  var until = Number(prop_('auth:lock:' + key) || 0);
+  if (!until) return 0;
+  var remain = until - Date.now();
+  return remain &gt; 0 ? Math.ceil(remain / 1000) : 0;
+}
+
+function recordAuthFailure_(key) {
+  var count = parseInt(prop_('auth:fail:' + key) || '0', 10) + 1;
+  setProp_('auth:fail:' + key, count);
+  var delay = delaySecondsFor_(count);
+  setProp_('auth:lock:' + key, Date.now() + delay * 1000);
+  noteFailureSurge_();
+  return delay;
+}
+
+function resetAuthFailure_(key) {
+  delProp_('auth:fail:' + key);
+  delProp_('auth:lock:' + key);
+}
+
+/** 10분 내 인증 실패 30회 이상 → 소유자 메일 1회(30분 제한) + 화면 배너 플래그 */
+function noteFailureSurge_() {
+  var now = Date.now();
+  var win = { start: 0, count: 0 };
+  try { win = JSON.parse(prop_('auth:window') || '{}'); } catch (e) {}
+  if (!win.start || (now - win.start) &gt; 600000) {
+    win = { start: now, count: 0 };
+  }
+  win.count += 1;
+  setProp_('auth:window', JSON.stringify(win));
+
+  if (win.count &lt; 30) return;
+  var lastAlert = Number(prop_('auth:alerted_at') || 0);
+  if (lastAlert &amp;&amp; (now - lastAlert) &lt; 1800000) return;   // 30분에 1회
+
+  setProp_('auth:alerted_at', now);
+  setProp_('auth:alert', JSON.stringify({ at: nowIso_(), count: win.count }));
+  try {
+    var to = prop_('OWNER_EMAIL') || Session.getEffectiveUser().getEmail();
+    if (to) {
+      MailApp.sendEmail(to, '[가족 프린터] 인증 실패가 급증했습니다',
+        '최근 10분 동안 PIN 인증 실패가 ' + win.count + '회 있었습니다.\n' +
+        '시각: ' + nowIso_() + '\n' +
+        'IP·토큰·PIN은 기록하지 않습니다. 필요하면 관리 화면에서 기기를 확인해 주세요.');
+    }
+  } catch (e3) {
+    console.warn('auth alert mail skipped: ' + e3);
+  }
+}
+
+function tokenRecord_(token) {
+  var raw = prop_('tok:' + sha256HexText_(token));
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch (e) { return null; }
+}
+
+/**
+ * 기기 토큰 검증. 성공 시 {ok:true, rec} 을, 실패 시 err_() 를 돌려준다.
+ * 발급된 토큰 요청은 점진 지연·차단과 무관하게 정상 동작한다(4.1.3).
+ */
+function authenticate_(payload, needScope) {
+  var token = String(payload.token || '');
+  if (token.length &lt; 32) {
+    return err_('auth_required', '기기 인증이 필요합니다. PIN을 한 번 입력해 주세요.');
+  }
+  var rec = tokenRecord_(token);
+  if (!rec) {
+    // 4.1.2 두 번째 발급 경로: Script Properties `STATUS_TOKEN_HASH` 에 해시를 직접 등록한 현황판 토큰
+    var fixed = prop_('STATUS_TOKEN_HASH');
+    if (fixed &amp;&amp; safeEqual_(fixed, sha256HexText_(token))) {
+      rec = {
+        device_id: 'status_props',
+        device_label: '현황판(Properties)',
+        sender: '현황판',
+        scope: ['status'],
+        issued_at: null,
+        expires_at: null,
+        last_seen: nowIso_(),
+        owner_hash: hmacHex_(prop_('SERVER_PEPPER'), 'status_props')
+      };
+    } else {
+      return err_('auth_required', '기기 인증을 찾을 수 없습니다. PIN을 다시 입력해 주세요.');
+    }
+  }
+  var exp = parseTime_(rec.expires_at);
+  if (exp &amp;&amp; exp &lt; Date.now()) {
+    delProp_('tok:' + sha256HexText_(token));
+    return err_('auth_required', '기기 인증이 만료되었습니다. PIN을 다시 입력해 주세요.');
+  }
+  if (needScope &amp;&amp; rec.scope &amp;&amp; rec.scope.indexOf(needScope) &lt; 0) {
+    return err_('not_owner', '이 기기에는 ' + needScope + ' 권한이 없습니다.');
+  }
+  rec.last_seen = nowIso_();
+  return { ok: true, code: 'ok', message: '', data: {}, rec: rec, token: token };
+}
+
+function touchToken_(auth) {
+  try {
+    var key = 'tok:' + sha256HexText_(auth.token);
+    var rec = auth.rec;
+    rec.last_seen = nowIso_();
+    setProp_(key, JSON.stringify(rec));
+    var devRaw = prop_('dev:' + rec.device_id);
+    if (devRaw) {
+      var dev = JSON.parse(devRaw);
+      dev.last_seen = rec.last_seen;
+      setProp_('dev:' + rec.device_id, JSON.stringify(dev));
+    }
+  } catch (e) {}
+}
+
+/* =====================================================================
+ * 5. register
+ * ===================================================================== */
+
+function actionRegister_(p) {
+  var key = 'global';
+  var remain = authBlockRemaining_(key);
+  if (remain &gt; 0) {
+    return err_('auth_delayed', 'PIN을 다시 시도하기까지 ' + remain + '초 남았습니다.', { retry_after: remain });
+  }
+
+  // PIN 정책: 영문(대소문자)·숫자·기호 6~30자리(ASCII 0x21~0x7E, 공백 불가). 대소문자를 구분한다.
+  var pin = String(p.pin === null || p.pin === undefined ? '' : p.pin);
+  if (!isValidPin_(pin)) {
+    return err_('bad_request', 'PIN은 영문·숫자·기호 6~30자리입니다. (공백 없이, 대소문자 구분)');
+  }
+  if (!prop_('PIN_ENC') || !prop_('PIN_AES_KEY')) {
+    return err_('server_error', '관리자 설정이 끝나지 않았습니다. 함장걸 님께 문의해 주세요.');
+  }
+
+  // 저장된 PIN 은 AES-256(Encrypt-then-MAC)으로 암호화돼 있고, 복호화해 상수시간 비교한다.
+  var pinOk = pinMatchesStored_('PIN_ENC', 'PIN_AES_KEY', pin);
+  if (pinOk === null) {
+    return err_('server_error', 'PIN 설정을 읽지 못했습니다. 함장걸 님께 문의해 주세요.');
+  }
+  if (!pinOk) {
+    var delay = recordAuthFailure_(key);
+    return err_('auth_delayed', 'PIN이 맞지 않습니다. ' + delay + '초 뒤에 다시 시도해 주세요.', { retry_after: delay });
+  }
+  resetAuthFailure_(key);
+
+  var deviceId = String(p.device_id || '');
+  if (!/^[0-9a-zA-Z_-]{8,64}$/.test(deviceId)) deviceId = newUuid_();
+  var deviceLabel = label_(p.device_label, '가족 기기', 24);
+  var sender = label_(p.sender, '가족', 12);
+
+  return withLock_(function () {
+    var token = randomToken_();
+    var tokenHash = sha256HexText_(token);
+    var now = new Date();
+    var expires = new Date(now.getTime() + CFG.TOKEN_DAYS * 86400000);
+    var ownerHash = hmacHex_(prop_('SERVER_PEPPER'), deviceId);
+    var scope = ['print', 'status', 'cancel'];
+
+    var rec = {
+      device_id: deviceId,
+      device_label: deviceLabel,
+      sender: sender,
+      scope: scope,
+      issued_at: isoKst_(now),
+      expires_at: isoKst_(expires),
+      last_seen: isoKst_(now),
+      owner_hash: ownerHash
+    };
+    setProp_('tok:' + tokenHash, JSON.stringify(rec));
+    setProp_('dev:' + deviceId, JSON.stringify({
+      token_hash: tokenHash,
+      device_label: deviceLabel,
+      sender: sender,
+      scope: scope,
+      issued_at: rec.issued_at,
+      expires_at: rec.expires_at,
+      last_seen: rec.last_seen
+    }));
+
+    return ok_({
+      token: token,
+      device_id: deviceId,
+      device_label: deviceLabel,
+      sender: sender,
+      scope: scope,
+      issued_at: rec.issued_at,
+      expires_at: rec.expires_at,
+      warn_days: CFG.TOKEN_WARN_DAYS
+    }, '이 기기를 등록했습니다.');
+  });
+}
+
+/* =====================================================================
+ * 6. 옵션 검증과 장수 계산 (5.1)
+ * ===================================================================== */
+
+/** "1-3, 5" → [1,2,3,5] (pageCount 기준 검증, 잘못된 문법은 null) */
+function parsePageRange_(text, pageCount) {
+  var s = String(text || '').trim();
+  if (!s) return null;
+  var parts = s.split(',');
+  var seen = {};
+  var out = [];
+  for (var i = 0; i &lt; parts.length; i++) {
+    var part = parts[i].trim();
+    if (!part) continue;
+    var m = part.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+    if (!m) return null;
+    var a = parseInt(m[1], 10);
+    var b = m[2] ? parseInt(m[2], 10) : a;
+    if (b &lt; a) return null;
+    if (pageCount &amp;&amp; (a &lt; 1 || b &gt; pageCount)) return null;
+    for (var n = a; n &lt;= b &amp;&amp; n &lt;= CFG.MAX_PAGES_SELECTED + 1; n++) {
+      if (!seen[n]) { seen[n] = true; out.push(n); }
+    }
+  }
+  if (!out.length) return null;
+  out.sort(function (x, y) { return x - y; });
+  return out;
+}
+
+/**
+ * 옵션 화이트리스트.
+ * `sides` 는 프린터가 단면 전용(SL-T1680W, IPP `sides: one-sided`)이므로 항상 one-sided.
+ * 수동 양면은 `duplex` 로 표현하고, 홀수/짝수 쪽 분리는 N100 데몬이 qpdf 로 수행한다.
+ */
+function normalizeOptions_(raw, pageCount) {
+  var o = raw || {};
+
+  var copies = clampInt_(o.copies, 1, CFG.MAX_COPIES, 1);
+  var color = (String(o.color) === 'mono') ? 'mono' : 'color';
+  var orientation = ['auto', 'portrait', 'landscape'].indexOf(String(o.orientation)) &gt;= 0
+    ? String(o.orientation) : 'auto';
+  var nup = [1, 2, 4].indexOf(parseInt(o.nup, 10)) &gt;= 0 ? parseInt(o.nup, 10) : 1;
+  var duplex = ['none', 'manual_long', 'manual_short'].indexOf(String(o.duplex)) &gt;= 0
+    ? String(o.duplex) : 'none';
+
+  var pages = 'all';
+  if (o.pages &amp;&amp; String(o.pages).trim() &amp;&amp; String(o.pages).trim() !== 'all') {
+    var parsed = parsePageRange_(o.pages, pageCount || 0);
+    if (!parsed) return { error: '페이지 범위가 올바르지 않습니다. 예: 1-3, 5' };
+    if (parsed.length &gt; CFG.MAX_PAGES_SELECTED) {
+      return { error: '한 번에 ' + CFG.MAX_PAGES_SELECTED + '쪽까지만 인쇄할 수 있습니다. 페이지 범위를 줄여 주세요.' };
+    }
+    pages = parsed.join(',');
+  }
+
+  return {
+    value: {
+      copies: copies,
+      color: color,
+      pages: pages,
+      orientation: orientation,
+      fit_to_page: true,          // 화면 고정 ON (6.2)
+      nup: nup,
+      sides: 'one-sided',         // 하드웨어 전제
+      duplex: duplex              // none | manual_long | manual_short
+    }
+  };
+}
+
+/**
+ * 5.1 계산식. pageCount 를 모르면 null(계산 중).
+ *   P = 페이지 범위 적용 후 페이지 수
+ *   인쇄 면수 = ceil(P / nup)
+ *   용지 장수 = 수동 양면이면 ceil(인쇄 면수 / 2), 단면이면 인쇄 면수
+ *   총 출력 장수 = 용지 장수 × 부수
+ */
+function computeSheetPlan_(options, pageCount) {
+  var P = null;
+  if (pageCount &amp;&amp; pageCount &gt; 0) {
+    if (options.pages &amp;&amp; options.pages !== 'all') {
+      var idx = String(options.pages).split(',');
+      P = idx.length;
+    } else {
+      P = pageCount;
+    }
+  }
+  if (!P) return null;
+  var sides = Math.ceil(P / options.nup);
+  var paperSheets = (options.duplex === 'none') ? sides : Math.ceil(sides / 2);
+  return {
+    selected_pages: P,
+    print_sides: sides,
+    paper_sheets: paperSheets,
+    total_sheets: paperSheets * options.copies,
+    total_print_sides: sides * options.copies
+  };
+}
+
+/* =====================================================================
+ * 7. 카운터 (4.2)
+ * ===================================================================== */
+
+function readJsonProp_(key, dflt) {
+  var raw = prop_(key);
+  if (!raw) return dflt;
+  try { return JSON.parse(raw); } catch (e) { return dflt; }
+}
+
+function todaySheetLedger_() {
+  var key = 'sheets:' + ymd_(new Date());
+  var v = readJsonProp_(key, null);
+  if (!v || typeof v.reserved !== 'number') v = { reserved: 0, confirmed_seen: 0, settled: {} };
+  if (!v.settled || typeof v.settled !== 'object') v.settled = {};
+  return { key: key, value: v };
+}
+
+/** meta 에 적힌 예약 장수 — 페이지 수 미확인 PDF 는 `reserved_sheets`(1장×부수)가 들어 있다. */
+function reservedSheetsForMeta_(meta) {
+  if (!meta) return 0;
+  if (typeof meta.reserved_sheets === 'number') return meta.reserved_sheets;
+  if (typeof meta.expected_sheets === 'number') return meta.expected_sheets;
+  return 0;
+}
+
+/**
+ * status.json 에서 끝난(`done`/`failed`/`canceled`/`expired`) 작업의 예약을 회수한다(P1-6).
+ * 완료된 작업의 `reserved` 가 남아 한도가 절반으로 줄던 문제를 막는다.
+ * job_id 별로 한 번만 빼도록 장부의 `settled` 맵에 기록한다(중복 차감 방지).
+ */
+function settleReservedFor_(snap) {
+  var led = todaySheetLedger_();
+  var v = led.value;
+  var jobs = (snap &amp;&amp; snap.jobs) || [];
+  var changed = false;
+  for (var i = 0; i &lt; jobs.length; i++) {
+    var job = jobs[i] || {};
+    var state = String(job.state || '');
+    if (['done', 'failed', 'canceled', 'expired', 'needs_check'].indexOf(state) &lt; 0) continue;
+    var jobId = String(job.job_id || '');
+    if (!jobId || v.settled[jobId] !== undefined) continue;
+    var sheets = typeof job.sheets === 'number' ? job.sheets : reservedSheetsForMeta_(readJobMetaOnly_(jobId));
+    v.settled[jobId] = sheets || 0;
+    v.reserved = Math.max(0, (v.reserved || 0) - (sheets || 0));
+    changed = true;
+  }
+  if (changed) setProp_(led.key, JSON.stringify(v));
+  return v;
+}
+
+function reservedSheetsToday_() {
+  return todaySheetLedger_().value.reserved || 0;
+}
+
+/** N100 이 status.json 에 쓴 오늘 확정 장수(읽기 전용, 캐시를 거치지 않는다) */
+function confirmedSheetsToday_() {
+  try {
+    var snap = readJson_(findChildFile_(getFolder_('status'), 'status.json'));
+    var n = Number((snap &amp;&amp; snap.counters ? snap.counters.sheets_today_confirmed : 0) || 0);
+    return isNaN(n) ? 0 : n;
+  } catch (e) {
+    return 0;
+  }
+}
+
+function addReservedSheets_(n) {
+  var led = todaySheetLedger_();
+  led.value.reserved = Math.max(0, (led.value.reserved || 0) + n);
+  setProp_(led.key, JSON.stringify(led.value));
+}
+
+function countJobFolders_(folder) {
+  var it = folder.getFolders();
+  var n = 0;
+  while (it.hasNext()) { it.next(); n++; }
+  return n;
+}
+
+function countReadyJobs_(jobsFolder, limit) {
+  var it = jobsFolder.getFolders();
+  var n = 0;
+  var scanned = 0;
+  while (it.hasNext() &amp;&amp; scanned &lt; (limit || 200)) {
+    var f = it.next();
+    scanned++;
+    if (findChildFile_(f, '.ready')) n++;
+  }
+  return n;
+}
+
+function countUnfinishedJobs_(jobsFolder, limit) {
+  var it = jobsFolder.getFolders();
+  var n = 0;
+  var scanned = 0;
+  while (it.hasNext() &amp;&amp; scanned &lt; (limit || 200)) {
+    var f = it.next();
+    scanned++;
+    if (!findChildFile_(f, '.ready')) n++;
+  }
+  return n;
+}
+
+/* =====================================================================
+ * 8. begin — 작업 접수 (3.3 / 5.1 / 5.3)
+ * ===================================================================== */
+
+function actionBegin_(p) {
+  var auth = authenticate_(p, 'print');
+  if (!auth.ok) return auth;
+
+  var jobId = String(p.job_id || '');
+  if (!isUuidV4_(jobId)) {
+    return err_('bad_request', '작업 번호가 올바르지 않습니다. 다시 시도해 주세요.');
+  }
+
+  var filename = safeFilename_(p.filename);
+  var size = parseInt(p.size, 10);
+  if (!(size &gt; 0)) return err_('bad_request', '파일 크기를 확인하지 못했습니다.');
+  if (size &gt; CFG.MAX_FILE_BYTES) {
+    return err_('too_large', '30 MB까지 보낼 수 있습니다. 나눠서 보내거나 비서 채팅으로 파일을 보내 주세요.');
+  }
+
+  var chunkCount = parseInt(p.chunk_count, 10);
+  if (!(chunkCount &gt;= 1) || chunkCount &gt; CFG.MAX_CHUNK_COUNT) {
+    return err_('bad_request', '조각 수가 올바르지 않습니다.');
+  }
+  var sha = String(p.sha256 || '').toLowerCase();
+  if (!isHex64_(sha)) {
+    return err_('bad_request', '파일 지문(sha256)이 올바르지 않습니다.');
+  }
+
+  var pageCount = parseInt(p.page_count, 10);
+  if (!(pageCount &gt; 0)) pageCount = 0;
+  if (pageCount &gt; CFG.MAX_PAGE_COUNT) {
+    // 예전처럼 0(미확인)으로 되돌리면 장수 상한·일일 한도를 모두 우회하게 된다.
+    return err_('sheet_limit',
+      '페이지 수가 ' + formatNum_(pageCount) + '쪽으로 너무 많습니다. ' + formatNum_(CFG.MAX_PAGE_COUNT) +
+      '쪽을 넘는 문서는 접수되지 않습니다. 나눠서 보내 주세요.',
+      { page_count: pageCount, max_page_count: CFG.MAX_PAGE_COUNT });
+  }
+
+  var norm = normalizeOptions_(p.options, pageCount);
+  if (norm.error) return err_('bad_request', norm.error);
+  var options = norm.value;
+
+  var plan = computeSheetPlan_(options, pageCount);
+  var expectedSheets = plan ? plan.total_sheets : null;
+  // 페이지 수를 확인하지 못한 PDF(page_count=0)도 일일 한도에는 최소 1장 × 부수로 계상한다.
+  var reserveSheets = expectedSheets !== null ? expectedSheets : Math.max(1, options.copies);
+
+  // 5.1 상한: 101장 이상은 접수 차단, 31장 이상은 확인 필요
+  if (expectedSheets !== null &amp;&amp; expectedSheets &gt; CFG.MAX_SHEETS_PER_JOB) {
+    return err_('sheet_limit',
+      '총 ' + formatNum_(expectedSheets) + '장입니다. ' + CFG.MAX_SHEETS_PER_JOB +
+      '장을 넘는 작업은 접수되지 않습니다. 페이지 범위나 부수를 줄여 주세요.',
+      { expected_sheets: expectedSheets, max_sheets: CFG.MAX_SHEETS_PER_JOB });
+  }
+  if (expectedSheets !== null &amp;&amp; expectedSheets &gt;= CFG.SHEET_CONFIRM_FROM &amp;&amp; p.confirm_large !== true) {
+    return err_('confirm_required', '총 ' + formatNum_(expectedSheets) + '장입니다. 계속할까요?',
+      { reason: 'sheet', expected_sheets: expectedSheets, max_sheets: CFG.MAX_SHEETS_PER_JOB });
+  }
+  if (options.color === 'color' &amp;&amp; expectedSheets !== null &amp;&amp; expectedSheets &gt;= CFG.COLOR_CONFIRM_FROM &amp;&amp; p.confirm_color !== true) {
+    return err_('confirm_required', '컬러로 ' + formatNum_(expectedSheets) + '장을 인쇄합니다. 계속할까요?',
+      { reason: 'color', expected_sheets: expectedSheets });
+  }
+
+  var sender = label_(p.sender, auth.rec.sender || '가족', 12);
+
+  return withLock_(function () {
+    var jobsFolder = getFolder_('jobs');
+
+    // 3.3 멱등: `jobs/` 뿐 아니라 `processing/` 까지 본다(P0-1).
+    // 데몬이 `.ready` 를 보고 processing/ 으로 옮긴 뒤 클라가 같은 job_id 로 다시 begin 하면,
+    // 예전에는 jobs/ 에 없다는 이유로 새 폴더를 만들어 **같은 PDF 가 두 번 인쇄**될 수 있었다.
+    var foundJob = jobFolderAnywhere_(jobId);
+    var existing = null;
+    if (foundJob) {
+      var foundMeta = readJson_(findChildFile_(foundJob.folder, 'meta.json'));
+      if (foundMeta) {
+        var dupState = foundJob.location === 'processing'
+          ? 'processing'
+          : (findChildFile_(foundJob.folder, '.ready') ? 'ready' : 'uploading');
+        return ok_({
+          duplicate: true,
+          location: foundJob.location,
+          job_id: jobId,
+          expected_sheets: foundMeta.expected_sheets,
+          max_sheets: CFG.MAX_SHEETS_PER_JOB,
+          chunk_count: foundMeta.chunk_count,
+          state: dupState
+        }, dupState === 'processing'
+          ? '이미 프린터로 넘긴 작업입니다. 같은 파일을 다시 보내지 않습니다.'
+          : '이미 접수된 작업입니다. 이어서 전송합니다.');
+      }
+      if (foundJob.location === 'jobs') existing = foundJob.folder;   // meta 없는 빈 폴더는 이어 쓴다
+    }
+
+    // 6.2 중복 전송 경고 (최근 10분 같은 sha256)
+    var dup = readJsonProp_('dup:' + sha, null);
+    if (dup &amp;&amp; dup.job_id &amp;&amp; dup.job_id !== jobId &amp;&amp; p.force_duplicate !== true &amp;&amp;
+        minutesSince_(dup.at) &lt;= CFG.DUP_WINDOW_MIN) {
+      return err_('duplicate_recent',
+        '방금 같은 파일을 보냈습니다. 또 인쇄할까요?',
+        { job_id: dup.job_id, seconds_ago: Math.round(minutesSince_(dup.at) * 60), filename: dup.filename || '' });
+    }
+
+    // 4.2 레이트 리밋
+    var now = new Date();
+    var hourKey = 'rl:h:' + ymdh_(now);
+    var hourly = parseInt(prop_(hourKey) || '0', 10);
+    if (hourly &gt;= CFG.HOURLY_JOBS) {
+      return err_('rate_limited', '한 시간에 ' + CFG.HOURLY_JOBS + '건까지 접수됩니다. 잠시 뒤에 다시 시도해 주세요.');
+    }
+    var dayKey = 'rl:d:' + ymd_(now);
+    var daily = parseInt(prop_(dayKey) || '0', 10);
+    if (daily &gt;= CFG.DAILY_JOBS) {
+      return err_('daily_limit', '오늘 접수 가능한 건수를 모두 썼습니다. 내일 다시 시도해 주세요.');
+    }
+    if (countUnfinishedJobs_(jobsFolder) &gt;= CFG.MAX_UPLOADS) {
+      return err_('too_many_uploads', '지금 전송 중인 작업이 ' + CFG.MAX_UPLOADS + '건입니다. 조금 뒤에 다시 시도해 주세요.');
+    }
+    if (countReadyJobs_(jobsFolder) &gt;= CFG.MAX_QUEUED) {
+      return err_('queue_full', '대기 중인 작업이 ' + CFG.MAX_QUEUED + '건입니다. 출력이 끝난 뒤에 다시 시도해 주세요.');
+    }
+    // 끝난 작업의 예약을 먼저 회수한다(P1-6) — 완료된 작업의 reserved 가 남아 한도가 절반으로 줄던 문제
+    // 현황 캐시를 거치지 않고 최신 상태로 판단한다.
+    settleReservedFor_(readStatus_());
+    var reserved = reservedSheetsToday_();
+    var confirmed = confirmedSheetsToday_();
+    if ((reserved + confirmed + reserveSheets) &gt; CFG.DAILY_SHEETS) {
+      return err_('daily_limit', '오늘 출력 장수 한도(' + CFG.DAILY_SHEETS + '장)에 가깝습니다. 남은 ' +
+        Math.max(0, CFG.DAILY_SHEETS - reserved - confirmed) + '장까지 가능합니다.');
+    }
+
+    // meta.json → 청크 → .ready 순서의 첫 단계
+    var folder = existing || jobsFolder.createFolder(jobId);
+    var nowIso = nowIso_();
+    var metaObj = {
+      schema: CFG.SCHEMA_JOB,
+      job_id: jobId,
+      owner_hash: auth.rec.owner_hash,
+      sender: sender,
+      filename: filename,
+      filename_short: shortFilename_(filename),
+      size: size,
+      chunk_count: chunkCount,
+      sha256: sha,
+      options: options,
+      expected_sheets: expectedSheets,
+      reserved_sheets: reserveSheets,
+      sheet_plan: plan || null,
+      page_count: pageCount || null,
+      requested_at: nowIso,
+      expires_at: isoKst_(new Date(now.getTime() + CFG.JOB_EXPIRE_HOURS * 3600000)),
+      client: CFG.CLIENT
+    };
+    var metaFile = writeJsonFile_(folder, 'meta.json', metaObj);
+    setProp_('metafile:' + jobId, metaFile.getId());
+
+    setProp_(hourKey, hourly + 1);
+    setProp_(dayKey, daily + 1);
+    if (expectedSheets !== null) addReservedSheets_(expectedSheets);
+    else addReservedSheets_(reserveSheets);        // 페이지 수 미확인 PDF 도 최소 1장×부수로 계상(P1-4)
+    setProp_('dup:' + sha, JSON.stringify({ job_id: jobId, at: nowIso, filename: filename }));
+    setProp_('upl:' + jobId, nowIso);
+    invalidateStatusCache_();
+
+    return ok_({
+      duplicate: false,
+      job_id: jobId,
+      owner_id: auth.rec.device_id,          // 7.1 계약 필드(자기 기기 id)
+      expected_sheets: expectedSheets,
+      max_sheets: CFG.MAX_SHEETS_PER_JOB,
+      chunk_count: chunkCount,
+      chunk_bytes: CFG.CHUNK_BYTES,
+      sheet_plan: plan || null,
+      options: options,
+      expires_at: metaObj.expires_at,
+      state: 'uploading'
+    }, '접수했습니다. 파일을 보내 주세요.');
+  });
+}
+
+function formatNum_(n) {
+  var s = String(Math.round(Number(n) || 0));
+  var out = '';
+  var i;
+  for (i = 0; i &lt; s.length; i++) {
+    if (i &gt; 0 &amp;&amp; ((s.length - i) % 3 === 0)) out += ',';
+    out += s.charAt(i);
+  }
+  return out;
+}
+
+/* =====================================================================
+ * 9. chunk — 4 MB 조각 수신 (3.3)
+ * ===================================================================== */
+
+function actionChunk_(p) {
+  var auth = authenticate_(p, 'print');
+  if (!auth.ok) return auth;
+
+  var jobId = String(p.job_id || '');
+  if (!isUuidV4_(jobId)) return err_('bad_request', '작업 번호가 올바르지 않습니다.');
+
+  var index = parseInt(p.index, 10);
+  var total = parseInt(p.total, 10);
+  if (!(index &gt;= 0) || !(total &gt;= 1) || index &gt;= total || total &gt; CFG.MAX_CHUNK_COUNT) {
+    return err_('bad_request', '조각 번호가 올바르지 않습니다.');
+  }
+
+  var data = String(p.data || '').replace(/\s+/g, '');
+  if (!data) return err_('bad_request', '보낼 데이터가 비어 있습니다.');
+  if (data.length &gt; CFG.MAX_CHUNK_CHARS) {
+    return err_('too_large', '한 번에 보낼 수 있는 크기를 넘었습니다. 다시 시도해 주세요.');
+  }
+  if (data.length % 4 !== 0) {
+    return err_('bad_request', '데이터 형식이 올바르지 않습니다. 다시 시도해 주세요.');
+  }
+
+  var declared = String(p.chunk_sha256 || '').toLowerCase();
+  if (!isHex64_(declared)) {
+    return err_('bad_request', '조각 지문이 올바르지 않습니다. 다시 시도해 주세요.');
+  }
+
+  var bytes;
+  try {
+    bytes = Utilities.base64Decode(data);
+  } catch (e) {
+    return err_('bad_request', '데이터를 읽지 못했습니다. 다시 시도해 주세요.');
+  }
+  var hash = sha256HexBytes_(bytes);
+  if (!safeEqual_(hash, declared)) {
+    return err_('bad_request', '보낸 데이터가 중간에 바뀌었습니다. 다시 시도해 주세요.');
+  }
+
+  return withLock_(function () {
+    var found = jobFolderAnywhere_(jobId);
+    if (!found) return err_('bad_request', '작업을 찾을 수 없습니다. 처음부터 다시 시도해 주세요.');
+    var folder = found.folder;
+
+    var meta = readJson_(findChildFile_(folder, 'meta.json'));
+    if (!meta) return err_('option_missing', '작업 정보를 읽지 못했습니다. 처음부터 다시 시도해 주세요.');
+    if (meta.owner_hash !== auth.rec.owner_hash) {
+      return err_('not_owner', '본인 작업만 이어서 보낼 수 있습니다.');
+    }
+    if (total !== meta.chunk_count) {
+      return err_('bad_request', '조각 수가 작업 정보와 다릅니다. 처음부터 다시 시도해 주세요.');
+    }
+    if (findChildFile_(folder, '.ready')) {
+      return ok_({ received: index, missing_count: 0, already_ready: true }, '이미 전송이 끝난 작업입니다.');
+    }
+
+    var name = 'chunk_' + pad3_(index) + '.b64';
+    var existingFile = findChildFile_(folder, name);
+
+    // 같은 인덱스 재전송: 같으면 성공, 다르면 충돌
+    if (existingFile) {
+      var prev = null;
+      try { prev = existingFile.getBlob().getDataAsString('UTF-8'); } catch (e2) { prev = null; }
+      if (prev !== null) {
+        var prevBytes = null;
+        try { prevBytes = Utilities.base64Decode(String(prev).replace(/\s+/g, '')); } catch (e3) { prevBytes = null; }
+        if (prevBytes &amp;&amp; safeEqual_(sha256HexBytes_(prevBytes), hash)) {
+          setProp_('upl:' + jobId, nowIso_());
+          return ok_({ received: index, missing_count: 0, idempotent: true }, '이미 받은 조각입니다.');
+        }
+      }
+      return err_('chunk_conflict', '같은 조각의 내용이 다릅니다. 처음부터 다시 시도해 주세요.');
+    }
+
+    writeTextFile_(folder, name, data, MimeType.PLAIN_TEXT);
+
+    // 조각 장부(해시·길이) — finish 에서 매니페스트를 만들 때 재다운로드 없이 사용
+    var ledger = readJsonProp_('uplh:' + jobId, {}) || {};
+    ledger[String(index)] = { h: hash, n: bytes.length };
+    setProp_('uplh:' + jobId, JSON.stringify(ledger));
+    setProp_('upl:' + jobId, nowIso_());
+
+    var received = 0;
+    for (var k in ledger) { if (ledger.hasOwnProperty(k)) received++; }
+    var it = folder.getFiles();
+    var onDisk = 0;
+    while (it.hasNext()) {
+      var f = it.next();
+      if (f.getName().indexOf('chunk_') === 0) onDisk++;
+    }
+    return ok_({ received: Math.max(received, onDisk), missing_count: Math.max(0, meta.chunk_count - onDisk) }, '받았습니다.');
+  }, CFG.CHUNK_LOCK_MS);
+}
+
+/* =====================================================================
+ * 10. finish — `.ready` 매니페스트 (5.3 / 7.3)
+ * ===================================================================== */
+
+function actionFinish_(p) {
+  var auth = authenticate_(p, 'print');
+  if (!auth.ok) return auth;
+
+  var jobId = String(p.job_id || '');
+  if (!isUuidV4_(jobId)) return err_('bad_request', '작업 번호가 올바르지 않습니다.');
+
+  return withLock_(function () {
+    var found = jobFolderAnywhere_(jobId);
+    if (!found) return err_('bad_request', '작업을 찾을 수 없습니다. 처음부터 다시 시도해 주세요.');
+    var folder = found.folder;
+    var meta = readJson_(findChildFile_(folder, 'meta.json'));
+    if (!meta) return err_('option_missing', '작업 정보를 읽지 못했습니다. 처음부터 다시 시도해 주세요.');
+    if (meta.owner_hash !== auth.rec.owner_hash) return err_('not_owner', '본인 작업만 마무리할 수 있습니다.');
+
+    var readyFile = findChildFile_(folder, '.ready');
+    if (readyFile) {
+      var prev = readJson_(readyFile);
+      return ok_({
+        status: 'QUEUED',
+        job_id: jobId,
+        expected_sheets: meta.expected_sheets,
+        position: queuePosition_(jobId),
+        already_ready: true,
+        chunk_count: prev ? prev.chunk_count : meta.chunk_count
+      }, '이미 접수 완료된 작업입니다.');
+    }
+
+    // 실제로 존재하는 조각과 장부 대조
+    var ledger = readJsonProp_('uplh:' + jobId, {}) || {};
+    var files = {};
+    var it = folder.getFiles();
+    while (it.hasNext()) {
+      var f = it.next();
+      var m = f.getName().match(/^chunk_(\d{3})\.b64$/);
+      if (m) files[parseInt(m[1], 10)] = f;
+    }
+
+    var missing = [];
+    var chunks = [];
+    var totalBytes = 0;
+    for (var i = 0; i &lt; meta.chunk_count; i++) {
+      if (!files[i]) { missing.push(i); continue; }
+      var entry = ledger[String(i)] || null;
+      var size = files[i].getSize();
+      // base64 텍스트 길이 → 원본 바이트 환산(장부가 있으면 그 값을 신뢰)
+      var rawSize = entry ? entry.n : Math.floor(size * 3 / 4);
+      totalBytes += rawSize;
+      chunks.push({
+        index: i,
+        file_id: files[i].getId(),
+        size: rawSize,
+        sha256: entry ? entry.h : null
+      });
+    }
+
+    if (missing.length) {
+      return ok_({ status: 'INCOMPLETE', job_id: jobId, missing: missing, missing_count: missing.length },
+        '아직 도착하지 않은 조각이 ' + missing.length + '개 있습니다.');
+    }
+    if (totalBytes !== meta.size) {
+      return err_('bad_request',
+        '받은 용량이 원본과 다릅니다(' + formatNum_(totalBytes) + ' / ' + formatNum_(meta.size) + '바이트). 처음부터 다시 시도해 주세요.');
+    }
+
+    var manifest = {
+      schema: CFG.SCHEMA_READY,
+      job_id: jobId,
+      meta_file_id: prop_('metafile:' + jobId) || (function () {
+        var mf = findChildFile_(folder, 'meta.json');
+        return mf ? mf.getId() : null;
+      })(),
+      chunk_count: meta.chunk_count,
+      total_bytes: totalBytes,
+      sha256: meta.sha256,
+      chunks: chunks,
+      written_at: nowIso_()
+    };
+    writeJsonFile_(folder, '.ready', manifest);
+    invalidateStatusCache_();
+
+    delProp_('uplh:' + jobId);
+    delProp_('upl:' + jobId);
+
+    return ok_({
+      status: 'QUEUED',
+      job_id: jobId,
+      expected_sheets: meta.expected_sheets,
+      chunk_count: meta.chunk_count,
+      total_bytes: totalBytes,
+      position: queuePosition_(jobId),
+      duplex: meta.options ? meta.options.duplex : 'none'
+    }, '접수 완료. 보통 1~2분 안에 출력이 시작됩니다.');
+  });
+}
+
+function queuePosition_(jobId) {
+  try {
+    var jobsFolder = getFolder_('jobs');
+    var it = jobsFolder.getFolders();
+    var pos = 0;
+    while (it.hasNext()) {
+      var f = it.next();
+      if (f.getName() === jobId) continue;
+      if (findChildFile_(f, '.ready')) pos++;
+    }
+    return pos + 1;
+  } catch (e) {
+    return 1;
+  }
+}
+
+/* =====================================================================
+ * 11. status — 조회 (5.4 / 6.3)
+ *    status.json 작성자는 N100 단독. GAS 는 읽기만 한다.
+ * ===================================================================== */
+
+function actionStatus_(p) {
+  var auth = authenticate_(p, 'status');
+  if (!auth.ok) return auth;
+  touchToken_(auth);
+
+  var snap = statusSnapshot_();
+  return ok_(shapeStatus_(snap, auth.rec));
+}
+
+/** 쓰기(접수·마무리·취소) 직후 현황 캐시를 비워 다음 조회가 새 상태를 보게 한다. */
+function invalidateStatusCache_() {
+  try { CacheService.getScriptCache().remove('pq:status:v1'); } catch (e) {}
+}
+
+function statusSnapshot_() {
+  var cache = CacheService.getScriptCache();
+  var hit = null;
+  try { hit = cache.get('pq:status:v1'); } catch (e) {}
+  if (hit) {
+    try { return JSON.parse(hit); } catch (e2) {}
+  }
+  var snap = readStatus_();
+  try {
+    var text = JSON.stringify(snap);
+    if (text.length &lt; 95000) cache.put('pq:status:v1', text, CFG.STATUS_CACHE_SEC);
+  } catch (e3) {}
+  return snap;
+}
+
+function readStatus_() {
+  var out = {
+    seq: 0,
+    written_at: null,
+    printer: { state: 'unknown', checked_at: null, model: 'SL-T1680W', capabilities: { sides: false, nup: [1, 2, 4], color: true } },
+    counters: {},
+    auth_alert: null,
+    jobs: [],
+    source: 'gas_fallback'
+  };
+
+  var statusFolder = null;
+  try { statusFolder = getFolder_('status'); } catch (e) {}
+
+  var base = null;
+  if (statusFolder) {
+    base = readJson_(findChildFile_(statusFolder, 'status.json'));
+  }
+
+  if (base &amp;&amp; typeof base === 'object') {
+    out.seq = Number(base.seq) || 0;
+    out.written_at = base.written_at || null;
+    if (base.printer) out.printer = mergeObj_(out.printer, base.printer);
+    if (base.counters) out.counters = base.counters;
+    if (base.jobs &amp;&amp; base.jobs.length) out.jobs = base.jobs.slice(0, 50);
+    out.source = 'n100';
+  } else {
+    // 데몬 가동 전 폴백: jobs/processing 폴더를 그대로 집계
+    out.jobs = buildJobsFromQueue_();
+    // seq 도메인 불일치(P1-8): 폴백은 epoch 초를 쓰지 않고 0 으로 둔다.
+    // N100 status.json 의 증가 카운터(1,2,3…)로 바뀔 때 화면이 seq 역행으로 멈추지 않게 한다.
+    out.seq = 0;
+    out.written_at = nowIso_();
+    out.counters = summarizeCounters_(out.jobs);
+    out.source = 'gas_fallback';
+  }
+
+  // status.json(N100 단독 작성)이 없을 때만 status/{job_id}.json 을 상태 근거로 쓴다.
+  // (status.json 이 있으면 그것이 진실이고, 개별 파일은 1단계 폴백용)
+  if (statusFolder &amp;&amp; out.source !== 'n100') {
+    var per = readPerJobStatus_(statusFolder);
+    var map = {};
+    var i;
+    for (i = 0; i &lt; out.jobs.length; i++) map[out.jobs[i].job_id] = out.jobs[i];
+    for (var jid in per) {
+      if (!per.hasOwnProperty(jid)) continue;
+      if (map[jid]) {
+        map[jid].state = per[jid].state || map[jid].state;
+        if (per[jid].stage) map[jid].stage = per[jid].stage;
+        if (per[jid].sheets) map[jid].sheets = per[jid].sheets;
+        if (per[jid].message) map[jid].message = per[jid].message;
+        if (per[jid].updated_at) map[jid].updated_at = per[jid].updated_at;
+      } else {
+        var meta = readJobMetaOnly_(jid);
+        if (meta) {
+          var entry = jobEntryFromMeta_(jid, meta, per[jid].state || 'queued');
+          entry.stage = per[jid].stage || null;
+          entry.message = per[jid].message || '';
+          map[jid] = entry;
+        }
+      }
+    }
+    var arr = [];
+    for (var k in map) { if (map.hasOwnProperty(k)) arr.push(map[k]); }
+    out.jobs = arr;
+  }
+
+  // 마지막 인증 급증 알림(1시간 이내)만 노출
+  var alert = readJsonProp_('auth:alert', null);
+  if (alert &amp;&amp; alert.at &amp;&amp; minutesSince_(alert.at) &lt;= 60) out.auth_alert = alert;
+
+  return out;
+}
+
+function mergeObj_(a, b) {
+  var out = {};
+  var k;
+  for (k in a) { if (a.hasOwnProperty(k)) out[k] = a[k]; }
+  for (k in b) { if (b.hasOwnProperty(k)) out[k] = b[k]; }
+  return out;
+}
+
+function readPerJobStatus_(statusFolder) {
+  var map = {};
+  try {
+    var it = statusFolder.getFiles();
+    var n = 0;
+    while (it.hasNext() &amp;&amp; n &lt; 60) {
+      var f = it.next();
+      n++;
+      var name = f.getName();
+      if (name === 'status.json' || name === 'heartbeat.json') continue;
+      var m = name.match(/^(.+)\.json$/);
+      if (!m) continue;
+      var obj = readJson_(f);
+      if (obj &amp;&amp; obj.job_id) map[obj.job_id] = obj;
+    }
+  } catch (e) {}
+  return map;
+}
+
+function readJobMetaOnly_(jobId) {
+  try {
+    var found = jobFolderAnywhere_(jobId);
+    if (!found) return null;
+    return readJson_(findChildFile_(found.folder, 'meta.json'));
+  } catch (e) {
+    return null;
+  }
+}
+
+function buildJobsFromQueue_() {
+  var out = [];
+  var keys = ['processing', 'jobs'];
+  for (var k = 0; k &lt; keys.length; k++) {
+    var folder;
+    try { folder = getFolder_(keys[k]); } catch (e) { continue; }
+    var it = folder.getFolders();
+    var scan = 0;
+    while (it.hasNext() &amp;&amp; scan &lt; 25) {
+      var f = it.next();
+      scan++;
+      var meta = readJson_(findChildFile_(f, 'meta.json'));
+      if (!meta) continue;
+      var state = keys[k] === 'processing' ? 'printing' : (findChildFile_(f, '.ready') ? 'queued' : 'uploading');
+      out.push(jobEntryFromMeta_(f.getName(), meta, state));
+    }
+  }
+  out.sort(function (a, b) { return parseTime_(b.requested_at) - parseTime_(a.requested_at); });
+  return out.slice(0, 50);
+}
+
+function jobEntryFromMeta_(jobId, meta, state) {
+  return {
+    job_id: jobId,
+    owner_hash: meta.owner_hash || '',
+    sender: meta.sender || '가족',
+    filename: meta.filename || '',
+    filename_short: meta.filename_short || shortFilename_(meta.filename || ''),
+    state: state,
+    sheets: meta.expected_sheets || null,
+    duplex: meta.options ? meta.options.duplex : 'none',
+    options: meta.options || {},
+    requested_at: meta.requested_at || null,
+    expires_at: meta.expires_at || null,
+    finished_at: null,
+    message: ''
+  };
+}
+
+function summarizeCounters_(jobs) {
+  var c = { queued: 0, printing: 0, done_today: 0, failed_today: 0, sheets_today_reserved: reservedSheetsToday_(), sheets_today_confirmed: 0 };
+  for (var i = 0; i &lt; jobs.length; i++) {
+    var s = jobs[i].state;
+    if (s === 'queued' || s === 'waiting_drive' || s === 'uploading') c.queued++;
+    else if (s === 'printing' || s === 'preflight' || s === 'assembling' || s === 'claimed') c.printing++;
+  }
+  return c;
+}
+
+/** 호출자별 mine·파일명 경계·만료 임박 계산 (4.5 / 5.6) */
+function shapeStatus_(snap, rec) {
+  var isAdmin = rec.scope &amp;&amp; rec.scope.indexOf('admin') &gt;= 0;
+  var jobs = [];
+  for (var i = 0; i &lt; snap.jobs.length; i++) {
+    var src = snap.jobs[i];
+    var mine = !!src.owner_hash &amp;&amp; safeEqual_(src.owner_hash, rec.owner_hash);
+    var job = {
+      job_id: src.job_id,
+      mine: mine,
+      sender: src.sender || '가족',
+      filename: mine || isAdmin ? (src.filename || '') : (src.filename_short || shortFilename_(src.filename || '')),
+      filename_short: src.filename_short || shortFilename_(src.filename || ''),
+      masked: !(mine || isAdmin),
+      state: src.state || 'queued',
+      stage: src.stage || null,
+      sheets: typeof src.sheets === 'number' ? src.sheets : null,
+      duplex: src.duplex || (src.options &amp;&amp; src.options.duplex) || 'none',
+      options: src.options || {},
+      requested_at: src.requested_at || null,
+      expires_at: src.expires_at || null,
+      finished_at: src.finished_at || null,
+      message: src.message || '',
+      expiring_badge: false,
+      expiring_soon: false,
+      cancellable: false,
+      can_resume_duplex: false
+    };
+    var expMin = src.expires_at ? (parseTime_(src.expires_at) - Date.now()) / 60000 : Infinity;
+    job.expiring_badge = expMin &lt;= 180 &amp;&amp; expMin &gt; 0;
+    job.expiring_soon = expMin &lt;= 60 &amp;&amp; expMin &gt; 0;
+    job.cancellable = mine &amp;&amp; ['queued', 'held', 'waiting_drive', 'uploading', 'assembling', 'preflight', 'waiting_duplex_flip'].indexOf(job.state) &gt;= 0;
+    job.can_resume_duplex = mine &amp;&amp; job.state === 'waiting_duplex_flip';
+    if (isAdmin) job.cancellable = job.cancellable || ['queued', 'held', 'waiting_duplex_flip'].indexOf(job.state) &gt;= 0;
+    jobs.push(job);
+  }
+
+  return {
+    seq: snap.seq,
+    written_at: snap.written_at,
+    server_time: nowIso_(),
+    source: snap.source,
+    printer: snap.printer,
+    counters: snap.counters || {},
+    auth_alert: snap.auth_alert || null,
+    jobs: jobs
+  };
+}
+
+/* =====================================================================
+ * 12. control — 취소 / 수동 양면 계속 (5.5 / 수동 양면 스펙)
+ * ===================================================================== */
+
+function controlFileName_(jobId, kind) {
+  return kind === 'resume' ? (jobId + '.resume.json') : (jobId + '.json');
+}
+
+function writeControl_(jobId, action, rec, extra) {
+  var controlFolder = getFolder_('control');
+  var nowIso = nowIso_();
+  var name = controlFileName_(jobId, action === 'resume_duplex' ? 'resume' : 'cancel');
+  var existing = readJson_(findChildFile_(controlFolder, name));
+  if (existing &amp;&amp; existing.action === action) {
+    return { duplicate: true, requested_at: existing.requested_at || null };
+  }
+  var body = {
+    schema: CFG.SCHEMA_CONTROL,
+    action: action,
+    job_id: jobId,
+    requested_at: nowIso,
+    requested_by: (rec.scope &amp;&amp; rec.scope.indexOf('admin') &gt;= 0) ? 'admin' : 'owner',
+    requester_hash: rec.owner_hash || '',
+    client: CFG.CLIENT
+  };
+  if (extra) {
+    for (var k in extra) { if (extra.hasOwnProperty(k)) body[k] = extra[k]; }
+  }
+  writeJsonFile_(controlFolder, name, body);
+  return { duplicate: false, requested_at: nowIso };
+}
+
+function jobStateFor_(jobId, snap) {
+  if (!snap) snap = statusSnapshot_();
+  for (var i = 0; i &lt; snap.jobs.length; i++) {
+    if (snap.jobs[i].job_id === jobId) return snap.jobs[i].state || 'queued';
+  }
+  return 'queued';
+}
+
+function actionCancel_(p) {
+  var auth = authenticate_(p, 'cancel');
+  if (!auth.ok) return auth;
+
+  var jobId = String(p.job_id || '');
+  if (!isUuidV4_(jobId)) return err_('bad_request', '작업 번호가 올바르지 않습니다.');
+
+  return withLock_(function () {
+    var found = jobFolderAnywhere_(jobId);
+    if (!found) return err_('bad_request', '작업을 찾을 수 없습니다.');
+    var meta = readJson_(findChildFile_(found.folder, 'meta.json'));
+    if (!meta) return err_('bad_request', '작업 정보를 읽지 못했습니다.');
+
+    var isAdmin = auth.rec.scope &amp;&amp; auth.rec.scope.indexOf('admin') &gt;= 0;
+    if (!isAdmin &amp;&amp; !safeEqual_(meta.owner_hash, auth.rec.owner_hash)) {
+      return err_('not_owner', '본인 작업만 취소할 수 있습니다.');
+    }
+
+    var state = jobStateFor_(jobId);
+    if (['printing', 'lp_started', 'done', 'failed', 'canceled', 'expired', 'needs_check'].indexOf(state) &gt;= 0) {
+      return err_('too_late', '이미 출력이 시작되어 취소할 수 없습니다.');
+    }
+    if (['queued', 'held', 'waiting_drive', 'uploading', 'assembling', 'preflight', 'waiting_duplex_flip'].indexOf(state) &lt; 0) {
+      return err_('bad_request', '지금은 취소할 수 없는 상태입니다(' + state + ').');
+    }
+
+    var res = writeControl_(jobId, 'cancel', auth.rec);
+    if (!res.duplicate) refundReservation_(meta, jobId);
+
+    // cancel 우선(P1-3): 수동 양면 계속 요청이 남아 있으면 지운다.
+    // 데몬이 cancel 과 resume 을 함께 집어 짝수 쪽이 한번 더 나가는 상황을 막는다.
+    var resumeCleared = false;
+    try {
+      var resumeFile = findChildFile_(getFolder_('control'), jobId + '.resume.json');
+      if (resumeFile) { resumeFile.setTrashed(true); resumeCleared = true; }
+    } catch (e) {
+      console.warn('resume control cleanup skipped: ' + e);
+    }
+    invalidateStatusCache_();
+
+    return ok_({
+      job_id: jobId,
+      accepted: true,
+      reason: res.duplicate ? 'already_requested' : 'accepted',
+      state: 'cancel_requested',
+      duplicate: res.duplicate,
+      resume_cleared: resumeCleared,
+      requested_at: res.requested_at
+    }, res.duplicate ? '이미 취소 요청이 접수되어 있습니다.' : '취소 요청을 접수했습니다. 출력이 시작되면 취소되지 않습니다.');
+  });
+}
+
+function refundReservation_(meta, jobId) {
+  try {
+    var sheets = reservedSheetsForMeta_(meta);
+    if (!sheets) return;
+    if (minutesSince_(meta.requested_at) &gt; 24 * 60) return;
+    var led = todaySheetLedger_();
+    var v = led.value;
+    if (jobId) v.settled[jobId] = sheets;          // 이후 settle 이 같은 작업을 또 빼지 않게
+    v.reserved = Math.max(0, (v.reserved || 0) - sheets);
+    setProp_(led.key, JSON.stringify(v));
+  } catch (e) {}
+}
+
+/**
+ * 수동 양면 1단계(홀수 쪽) 출력 후 사용자가 누르는 `[짝수 쪽 인쇄 계속]`.
+ * `PrintQueue/control/{job_id}.resume.json` 을 만들고 N100 이 다음 주기에 집는다.
+ */
+function actionResumeDuplex_(p) {
+  var auth = authenticate_(p, 'cancel');
+  if (!auth.ok) return auth;
+
+  var jobId = String(p.job_id || '');
+  if (!isUuidV4_(jobId)) return err_('bad_request', '작업 번호가 올바르지 않습니다.');
+
+  return withLock_(function () {
+    var found = jobFolderAnywhere_(jobId);
+    if (!found) return err_('bad_request', '작업을 찾을 수 없습니다.');
+    var meta = readJson_(findChildFile_(found.folder, 'meta.json'));
+    if (!meta) return err_('bad_request', '작업 정보를 읽지 못했습니다.');
+
+    var isAdmin = auth.rec.scope &amp;&amp; auth.rec.scope.indexOf('admin') &gt;= 0;
+    if (!isAdmin &amp;&amp; !safeEqual_(meta.owner_hash, auth.rec.owner_hash)) {
+      return err_('not_owner', '본인 작업만 계속할 수 있습니다.');
+    }
+
+    var duplex = meta.options ? meta.options.duplex : 'none';
+    if (duplex === 'none') {
+      return err_('bad_request', '수동 양면 작업이 아닙니다.');
+    }
+
+    var state = jobStateFor_(jobId);
+    if (state === 'expired') {
+      return err_('expired', '시간이 지나 만료된 작업입니다. 같은 파일을 다시 보내 주세요.');
+    }
+    if (state !== 'waiting_duplex_flip') {
+      return err_('not_ready', '지금은 짝수 쪽 인쇄를 계속할 수 있는 상태가 아닙니다(' + state + ').');
+    }
+
+    var res = writeControl_(jobId, 'resume_duplex', auth.rec, { duplex: duplex, stage: 'second_side' });
+    invalidateStatusCache_();
+    return ok_({
+      job_id: jobId,
+      accepted: true,
+      state: 'resume_requested',
+      duplicate: res.duplicate,
+      requested_at: res.requested_at,
+      control_file: controlFileName_(jobId, 'resume')
+    }, res.duplicate ? '이미 계속 요청이 접수되어 있습니다.' : '짝수 쪽 인쇄를 요청했습니다. 잠시 뒤 출력이 시작됩니다.');
+  });
+}
+
+/* =====================================================================
+ * 13. admin (4.1.4 / 4.6)
+ * ===================================================================== */
+
+function actionAdmin_(p) {
+  var key = 'admin';
+  var remain = authBlockRemaining_(key);
+  if (remain &gt; 0) {
+    return err_('auth_delayed', '다시 시도하기까지 ' + remain + '초 남았습니다.', { retry_after: remain });
+  }
+  var pin = String(p.admin_pin === null || p.admin_pin === undefined ? '' : p.admin_pin);
+  if (!prop_('ADMIN_PIN_ENC') || !prop_('PIN_AES_KEY')) {
+    return err_('server_error', '관리자 PIN 이 설정되지 않았습니다.');
+  }
+  if (!isValidPin_(pin)) {
+    return err_('bad_request', '관리자 PIN은 영문·숫자·기호 6~30자리입니다.');
+  }
+  var pinOk = pinMatchesStored_('ADMIN_PIN_ENC', 'PIN_AES_KEY', pin);
+  if (pinOk === null) {
+    return err_('server_error', '관리자 PIN 설정을 읽지 못했습니다.');
+  }
+  if (!pinOk) {
+    var delay = recordAuthFailure_(key);
+    return err_('auth_delayed', '관리자 PIN이 맞지 않습니다. ' + delay + '초 뒤에 다시 시도해 주세요.', { retry_after: delay });
+  }
+  resetAuthFailure_(key);
+
+  var op = String(p.op || '');
+  var args = p.args || {};
+
+  if (op === 'devices') {
+    var all = props_().getProperties();
+    var list = [];
+    for (var k in all) {
+      if (!all.hasOwnProperty(k) || k.indexOf('dev:') !== 0) continue;
+      try {
+        var d = JSON.parse(all[k]);
+        list.push({
+          device_id: k.substring(4),
+          device_label: d.device_label || '',
+          sender: d.sender || '',
+          issued_at: d.issued_at,
+          expires_at: d.expires_at,
+          last_seen: d.last_seen
+        });
+      } catch (e) {}
+    }
+    list.sort(function (a, b) { return parseTime_(b.last_seen) - parseTime_(a.last_seen); });
+    return ok_({ devices: list, count: list.length });
+  }
+
+  if (op === 'revoke') {
+    var target = String(args.device_id || '');
+    var devRaw = prop_('dev:' + target);
+    if (!devRaw) return err_('bad_request', '해당 기기를 찾을 수 없습니다.');
+    var dev = JSON.parse(devRaw);
+    if (dev.token_hash) delProp_('tok:' + dev.token_hash);
+    delProp_('dev:' + target);
+    return ok_({ revoked: target }, '기기를 폐기했습니다.');
+  }
+
+  if (op === 'unlock') {
+    var keys = ['global', 'admin'];
+    for (var i = 0; i &lt; keys.length; i++) resetAuthFailure_(keys[i]);
+    delProp_('auth:window');
+    return ok_({ unlocked: true }, '인증 지연을 해제했습니다.');
+  }
+
+  if (op === 'issue_status_token') {
+    // 거실 태블릿 상시 현황판용: 인쇄 권한이 없는 status 전용 토큰(4.1.2)
+    var label2 = label_(args.device_label, '현황판', 24);
+    var token2 = randomToken_();
+    var tokenHash2 = sha256HexText_(token2);
+    var devId2 = 'status-' + token2.substring(0, 8);
+    var now2 = new Date();
+    var rec2 = {
+      device_id: devId2,
+      device_label: label2,
+      sender: '현황판',
+      scope: ['status'],
+      issued_at: isoKst_(now2),
+      expires_at: isoKst_(new Date(now2.getTime() + CFG.TOKEN_DAYS * 86400000)),
+      last_seen: isoKst_(now2),
+      owner_hash: hmacHex_(prop_('SERVER_PEPPER'), devId2)
+    };
+    setProp_('tok:' + tokenHash2, JSON.stringify(rec2));
+    setProp_('dev:' + devId2, JSON.stringify({
+      token_hash: tokenHash2, device_label: label2, sender: '현황판', scope: rec2.scope,
+      issued_at: rec2.issued_at, expires_at: rec2.expires_at, last_seen: rec2.last_seen
+    }));
+    return ok_({ token: token2, scope: rec2.scope, device_id: devId2, expires_at: rec2.expires_at },
+      '현황판 토큰을 발급했습니다. 인쇄 권한은 없습니다.');
+  }
+
+  if (op === 'confirm_identity') {
+    setProp_('printer_identity', JSON.stringify(args.identity || {}));
+    setProp_('printer_identity_at', nowIso_());
+    return ok_({ identity: args.identity || {}, at: nowIso_() }, '프린터 신원을 저장했습니다.');
+  }
+
+  if (op === 'printer') {
+    return ok_({
+      identity: readJsonProp_('printer_identity', null),
+      identity_at: prop_('printer_identity_at') || null,
+      status: statusSnapshot_()
+    });
+  }
+
+  if (op === 'reset_counters') {
+    var day = ymd_(new Date());
+    delProp_('sheets:' + day);
+    delProp_('rl:d:' + day);
+    return ok_({ reset: day }, '오늘 카운터를 초기화했습니다.');
+  }
+
+  return err_('bad_request', '알 수 없는 관리 작업입니다.');
+}
+
+/* =====================================================================
+ * 13-A. Word(.doc/.docx) → PDF 변환 (convert_doc)
+ * ---------------------------------------------------------------------
+ * 화면은 인쇄 접수 **전에** 이 액션으로 PDF 를 받아, 기존 PDF 경로
+ * (begin → chunk → finish)를 그대로 탄다. 그래서 쪽수 계산·30/100장 규칙·
+ * 4 MB 청크 업로드가 한 줄도 바뀌지 않는다.
+ *
+ *   요청: { action:'convert_doc', token, upload_id(uuid4), index, total,
+ *           filename, mime, size, data(base64 조각) }
+ *   응답: { done:false, received, total }                  — 아직 조각이 남음
+ *         { done:true, pdf_base64, pdf_bytes, name, ... }  — 변환 완료
+ *
+ *   - 4 MB 이하 문서는 total=1 한 번으로 끝난다. 그보다 크면 4 MB 조각으로 나눠 보낸다.
+ *   - 조각은 `PrintQueue/convert_tmp/{upload_id}/` 에 잠시 쌓고, 다 모이면
+ *     임시 Google 문서를 만들어 PDF 로 내려받은 뒤 임시 문서·폴더를 즉시 지운다.
+ *   - 변환은 Drive 고급 서비스(v2 `Drive.Files.insert` / v3 `Drive.Files.create`)를
+ *     먼저 쓰고, 서비스가 없으면 REST(resumable upload)로 같은 일을 한다.
+ * ===================================================================== */
+
+function actionConvertDoc_(p) {
+  var auth = authenticate_(p, 'print');
+  if (!auth.ok) return auth;
+
+  var uploadId = String(p.upload_id || '');
+  if (!isUuidV4_(uploadId)) {
+    return err_('bad_request', '변환 요청 번호가 올바르지 않습니다. 파일을 다시 골라 주세요.');
+  }
+
+  var total = parseInt(p.total, 10);
+  if (!(total &gt;= 1) || total &gt; CFG.DOC_MAX_CHUNKS) {
+    return err_('bad_request', '조각 수가 올바르지 않습니다. 파일을 다시 골라 주세요.');
+  }
+  var index = parseInt(p.index, 10);
+  if (!(index &gt;= 0) || index &gt;= total) {
+    return err_('bad_request', '조각 번호가 올바르지 않습니다.');
+  }
+
+  var data = String(p.data || '');
+  if (!data) return err_('bad_request', '문서 데이터가 비어 있습니다.');
+  if (data.length &gt; CFG.MAX_CHUNK_CHARS) {
+    return err_('too_large', '한 번에 보낼 수 있는 크기를 넘었습니다. 다시 시도해 주세요.');
+  }
+
+  var name = safeFilename_(p.filename);
+  var kind = docKind_(name, p.mime);
+  if (!kind) {
+    return err_('unsupported', 'Word 문서(.doc·.docx)만 PDF로 바꿀 수 있습니다. 다른 파일은 PDF로 저장해 올려 주세요.');
+  }
+
+  var size = parseInt(p.size, 10);
+  if (!(size &gt; 0)) size = 0;
+  if (size &gt; CFG.DOC_MAX_BYTES) {
+    return err_('too_large', 'Word 문서는 ' + Math.round(CFG.DOC_MAX_BYTES / 1048576) +
+      ' MB까지 PDF로 바꿀 수 있습니다. 나눠서 보내 주세요.');
+  }
+
+  // 기기당 시간당 변환 횟수 (조각 중 첫 요청에서만 센다)
+  if (index === 0) {
+    var hourKey = 'conv:h:' + ymdh_(new Date()) + ':' + String(auth.rec.device_id || 'x');
+    var used = parseInt(prop_(hourKey) || '0', 10);
+    if (used &gt;= CFG.DOC_CONVERT_PER_HOUR) {
+      return err_('rate_limited', 'Word 문서 변환은 한 시간에 ' + CFG.DOC_CONVERT_PER_HOUR +
+        '번까지 됩니다. 잠시 뒤에 다시 시도해 주세요.');
+    }
+    setProp_(hourKey, used + 1);
+  }
+
+  var tmp = docTmpFolder_(uploadId);
+  writeTextFile_(tmp, docChunkName_(index), data, MimeType.PLAIN_TEXT);
+
+  var missing = docMissingChunks_(tmp, total);
+  if (missing.length) {
+    return ok_({
+      done: false,
+      upload_id: uploadId,
+      received: total - missing.length,
+      total: total
+    }, '조각을 받았습니다.');
+  }
+
+  return docConvertChunks_(tmp, total, name, kind);
+}
+
+/** '.docx' → 'docx', '.doc' → 'doc', 그 밖은 '' */
+function docKind_(name, mime) {
+  var n = String(name || '').toLowerCase();
+  var m = String(mime || '').toLowerCase();
+  if (/\.docx$/.test(n) || m === DOC_MIME.docx) return 'docx';
+  if (/\.doc$/.test(n) || m === DOC_MIME.doc) return 'doc';
+  return '';
+}
+
+/** '가족 안내문.docx' → '가족 안내문.pdf' */
+function pdfNameFor_(name) {
+  var base = safeFilename_(name).replace(/\.docx?$/i, '');
+  if (!base || base === 'document.pdf') base = '문서';
+  return base + '.pdf';
+}
+
+function docChunkName_(index) { return pad3_(index) + '.b64'; }
+
+/** `PrintQueue/convert_tmp/{upload_id}/` — 없으면 만든다. */
+function docTmpFolder_(uploadId) {
+  var root = getFolder_('root');
+  var base = findChildFolder_(root, 'convert_tmp');
+  if (!base) base = root.createFolder('convert_tmp');
+  var f = findChildFolder_(base, uploadId);
+  if (!f) f = base.createFolder(uploadId);
+  return f;
+}
+
+/** 아직 오지 않은 조각 번호 목록 */
+function docMissingChunks_(folder, total) {
+  var have = {};
+  var it = folder.getFiles();
+  while (it.hasNext()) {
+    var n = it.next().getName();
+    if (/^\d{3}\.b64$/.test(n)) have[n] = true;
+  }
+  var missing = [];
+  for (var i = 0; i &lt; total; i++) {
+    if (!have[docChunkName_(i)]) missing.push(i);
+  }
+  return missing;
+}
+
+/** 조각을 모두 합쳐 PDF 로 바꾼다. 성공·실패와 무관하게 임시 폴더는 지운다. */
+function docConvertChunks_(tmp, total, name, kind) {
+  try {
+    var b64 = '';
+    for (var i = 0; i &lt; total; i++) {
+      var f = findChildFile_(tmp, docChunkName_(i));
+      if (!f) return err_('incomplete', '조각이 모자랍니다. 파일을 다시 골라 주세요.');
+      b64 += String(f.getBlob().getDataAsString('UTF-8')).replace(/\s+/g, '');
+    }
+    var bytes = Utilities.base64Decode(b64);
+    b64 = '';
+    if (!bytes || !bytes.length) throw new Error('empty_source');
+    if (bytes.length &gt; CFG.DOC_MAX_BYTES) {
+      return err_('too_large', 'Word 문서는 ' + Math.round(CFG.DOC_MAX_BYTES / 1048576) +
+        ' MB까지 PDF로 바꿀 수 있습니다.');
+    }
+
+    var blob = Utilities.newBlob(bytes, DOC_MIME[kind], name);
+    var pdf = docToPdf_(name, blob);
+    var pdfBytes = pdf.getBytes();
+    if (!pdfBytes || !pdfBytes.length) throw new Error('empty_pdf');
+
+    return ok_({
+      done: true,
+      upload_id: tmp.getName(),
+      name: pdfNameFor_(name),
+      source_name: name,
+      source_kind: kind,
+      source_bytes: bytes.length,
+      pdf_bytes: pdfBytes.length,
+      pdf_base64: Utilities.base64Encode(pdfBytes)
+    }, 'PDF로 바꿨습니다.');
+  } catch (e) {
+    var msg = String((e &amp;&amp; e.message) || e);
+    console.warn('convert_doc: ' + msg);
+    if (msg.indexOf('drive_api_missing') &gt;= 0) {
+      return err_('convert_unavailable', 'PDF 변환 기능이 아직 켜지지 않았습니다. 함장걸 님께 알려 주세요.');
+    }
+    return err_('convert_failed',
+      'Word 문서를 PDF로 바꾸지 못했습니다. 문서가 손상됐거나 암호가 걸려 있으면 바꿀 수 없습니다. PDF로 저장해 올려 주세요.');
+  } finally {
+    try { tmp.setTrashed(true); } catch (e2) {}
+  }
+}
+
+/** .doc/.docx 바이트 → PDF Blob. 임시 Google 문서는 바이트를 읽은 직후 지운다. */
+function docToPdf_(name, blob) {
+  var docId = driveCreateGoogleDoc_(name, blob);
+  try {
+    var pdfBlob = DriveApp.getFileById(docId).getAs('application/pdf');
+    var bytes = pdfBlob.getBytes();          // 지우기 전에 바이트를 모두 읽어 둔다
+    return Utilities.newBlob(bytes, 'application/pdf', pdfNameFor_(name));
+  } finally {
+    driveRemoveGoogleDoc_(docId);
+  }
+}
+
+/** Drive 고급 서비스가 붙어 있으면 2(v2)·3(v3), 없으면 0 */
+function driveServiceVersion_() {
+  if (typeof Drive === 'undefined' || !Drive || !Drive.Files) return 0;
+  if (Drive.Files.insert) return 2;
+  if (Drive.Files.create) return 3;
+  return 0;
+}
+
+/** 업로드한 .doc/.docx 를 Google 문서로 **변환 생성**하고 파일 ID 를 돌려준다. */
+function driveCreateGoogleDoc_(name, blob) {
+  var ver = driveServiceVersion_();
+  if (ver === 2) {
+    var f2 = Drive.Files.insert({ title: name, mimeType: GDOC_MIME }, blob);
+    if (!f2 || !f2.id) throw new Error('convert_failed_noid');
+    return f2.id;
+  }
+  if (ver === 3) {
+    var f3 = Drive.Files.create({ name: name, mimeType: GDOC_MIME }, blob, { fields: 'id' });
+    if (!f3 || !f3.id) throw new Error('convert_failed_noid');
+    return f3.id;
+  }
+  return driveRestCreateGoogleDoc_(name, blob);
+}
+
+/** 고급 서비스가 없을 때: Drive REST resumable upload 로 같은 변환을 한다. */
+function driveRestCreateGoogleDoc_(name, blob) {
+  var token = ScriptApp.getOAuthToken();
+  if (!token) throw new Error('drive_api_missing');
+  var ctype = blob.getContentType() || DOC_MIME.docx;
+
+  var init = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&amp;fields=id', {
+    method: 'post',
+    contentType: 'application/json; charset=UTF-8',
+    headers: { Authorization: 'Bearer ' + token, 'X-Upload-Content-Type': ctype },
+    payload: JSON.stringify({ name: name, mimeType: GDOC_MIME }),
+    muteHttpExceptions: true
+  });
+  if (init.getResponseCode() !== 200) {
+    throw new Error('drive_rest_init_' + init.getResponseCode() + ': ' +
+      String(init.getContentText()).substring(0, 160));
+  }
+  var headers = init.getHeaders() || {};
+  var loc = headers['Location'] || headers['location'];
+  if (!loc) throw new Error('drive_rest_noloc');
+
+  var put = UrlFetchApp.fetch(loc, {
+    method: 'put',
+    contentType: ctype,
+    headers: { Authorization: 'Bearer ' + token },
+    payload: blob.getBytes(),
+    muteHttpExceptions: true
+  });
+  var code = put.getResponseCode();
+  if (code &lt; 200 || code &gt;= 300) {
+    throw new Error('drive_rest_put_' + code + ': ' + String(put.getContentText()).substring(0, 160));
+  }
+  var out = {};
+  try { out = JSON.parse(put.getContentText() || '{}'); } catch (e) {}
+  if (!out || !out.id) throw new Error('drive_rest_noid');
+  return out.id;
+}
+
+/** 임시 Google 문서 즉시 삭제 — 고급 서비스(영구 삭제) → DriveApp(휴지통) 순서 */
+function driveRemoveGoogleDoc_(docId) {
+  try {
+    var ver = driveServiceVersion_();
+    if (ver === 2 &amp;&amp; Drive.Files.remove) { Drive.Files.remove(docId); return true; }
+    if (ver === 3) {
+      if (Drive.Files.remove) { Drive.Files.remove(docId); return true; }
+      if (Drive.Files.delete) { Drive.Files.delete(docId); return true; }
+    }
+  } catch (e) {
+    console.warn('driveRemoveGoogleDoc_ advanced: ' + e);
+  }
+  // 고급 서비스가 없으면 REST DELETE 로 영구 삭제
+  try {
+    if (driveServiceVersion_() === 0) {
+      var token = ScriptApp.getOAuthToken();
+      if (token) {
+        var del = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(docId), {
+          method: 'delete',
+          headers: { Authorization: 'Bearer ' + token },
+          muteHttpExceptions: true
+        });
+        var dcode = del.getResponseCode();
+        if (dcode &gt;= 200 &amp;&amp; dcode &lt; 300) return true;
+        console.warn('driveRemoveGoogleDoc_ rest: HTTP ' + dcode);
+      }
+    }
+  } catch (e3) {
+    console.warn('driveRemoveGoogleDoc_ rest: ' + e3);
+  }
+  try {
+    DriveApp.getFileById(docId).setTrashed(true);
+    return true;
+  } catch (e2) {
+    console.warn('driveRemoveGoogleDoc_ trash: ' + e2);
+    return false;
+  }
+}
+
+/* ---------- 자가 점검: Word → PDF 변환 (에디터에서 1회 실행) ---------- */
+
+function selfTestDocConvert() {
+  var lines = [];
+  var okCount = 0;
+  var failCount = 0;
+  function check(name, fn) {
+    try {
+      var v = fn();
+      if (v === true || v === undefined || v === null) { lines.push('[OK]   ' + name); okCount++; }
+      else { lines.push('[OK]   ' + name + ' → ' + v); okCount++; }
+    } catch (e) {
+      lines.push('[FAIL] ' + name + ' → ' + e);
+      failCount++;
+    }
+  }
+
+  check('확장자 판별', function () {
+    if (docKind_('가족 안내.docx', '') !== 'docx') throw new Error('.docx 판별 실패');
+    if (docKind_('가족 안내.DOC', '') !== 'doc') throw new Error('.doc 대소문자 판별 실패');
+    if (docKind_('안내.pdf', 'application/pdf') !== '') throw new Error('PDF 를 Word 로 오인');
+    return 'docx/doc 구분 · PDF 거부';
+  });
+
+  check('PDF 이름', function () {
+    if (pdfNameFor_('가족 안내문.docx') !== '가족 안내문.pdf') throw new Error('docx: ' + pdfNameFor_('가족 안내문.docx'));
+    if (pdfNameFor_('a.doc') !== 'a.pdf') throw new Error('doc: ' + pdfNameFor_('a.doc'));
+    return '.docx · .doc → .pdf';
+  });
+
+  check('Drive 변환 경로', function () {
+    var v = driveServiceVersion_();
+    if (v === 2) return '고급 서비스 v2 (Drive.Files.insert)';
+    if (v === 3) return '고급 서비스 v3 (Drive.Files.create)';
+    return '고급 서비스 없음 → REST(resumable) 폴백 사용';
+  });
+
+  check('변환 왕복(최소 .docx → PDF)', function () {
+    var bytes = testDocxBytes_();
+    var blob = Utilities.newBlob(bytes, DOC_MIME.docx, 'self-test.docx');
+    var pdf = docToPdf_('self-test.docx', blob);
+    var pdfBytes = pdf.getBytes();
+    var head = '';
+    for (var i = 0; i &lt; 5 &amp;&amp; i &lt; pdfBytes.length; i++) head += String.fromCharCode(pdfBytes[i] &amp; 255);
+    if (head !== '%PDF-') throw new Error('PDF 헤더가 아님: ' + pdfBytes.length + ' B');
+    return bytes.length + ' B docx → ' + pdfBytes.length + ' B pdf';
+  });
+
+  check('임시 폴더 정리', function () {
+    var root = getFolder_('root');
+    var base = findChildFolder_(root, 'convert_tmp');
+    if (!base) return 'convert_tmp 없음(첫 변환 때 만들어짐)';
+    var it = base.getFolders();
+    var n = 0;
+    while (it.hasNext()) { it.next(); n++; }
+    return '남은 임시 폴더 ' + n + '개';
+  });
+
+  var summary = 'Word→PDF 자가 점검: OK ' + okCount + ' / FAIL ' + failCount;
+  var text = summary + '\n' + lines.join('\n');
+  console.info(text);
+  return text;
+}
+
+/* ---------- 자가 점검용 최소 .docx 생성 (ZIP stored) ---------- */
+
+function testDocxBytes_() {
+  var files = [
+    {
+      name: '[Content_Types].xml',
+      text: '&lt;?xml version="1.0" encoding="UTF-8" standalone="yes"?&gt;' +
+        '&lt;Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"&gt;' +
+        '&lt;Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/&gt;' +
+        '&lt;Default Extension="xml" ContentType="application/xml"/&gt;' +
+        '&lt;Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/&gt;' +
+        '&lt;/Types&gt;'
+    },
+    {
+      name: '_rels/.rels',
+      text: '&lt;?xml version="1.0" encoding="UTF-8" standalone="yes"?&gt;' +
+        '&lt;Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"&gt;' +
+        '&lt;Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/&gt;' +
+        '&lt;/Relationships&gt;'
+    },
+    {
+      name: 'word/document.xml',
+      text: '&lt;?xml version="1.0" encoding="UTF-8" standalone="yes"?&gt;' +
+        '&lt;w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"&gt;&lt;w:body&gt;' +
+        '&lt;w:p&gt;&lt;w:r&gt;&lt;w:t&gt;가족 프린터 Word→PDF 자가 점검&lt;/w:t&gt;&lt;/w:r&gt;&lt;/w:p&gt;' +
+        '&lt;w:p&gt;&lt;w:r&gt;&lt;w:t&gt;DOCX to PDF self test.&lt;/w:t&gt;&lt;/w:r&gt;&lt;/w:p&gt;' +
+        '&lt;w:sectPr&gt;&lt;w:pgSz w:w="11906" w:h="16838"/&gt;&lt;/w:sectPr&gt;' +
+        '&lt;/w:body&gt;&lt;/w:document&gt;'
+    }
+  ];
+
+  var out = [];
+  var central = [];
+  var offset = 0;
+  for (var i = 0; i &lt; files.length; i++) {
+    var nb = utf8Encode_(files[i].name);
+    var db = utf8Encode_(files[i].text);
+    var crc = docZipCrc32_(db);
+
+    // 로컬 헤더: 서명(4) 버전(2) 플래그(2) 압축방식(2) 시각(2) 날짜(2) CRC(4) 압축크기(4) 원본크기(4)
+    var local = [0x50, 0x4b, 0x03, 0x04];
+    docPushLe16_(local, 20);
+    docPushLe16_(local, 0);
+    docPushLe16_(local, 0);
+    docPushLe16_(local, 0);
+    docPushLe16_(local, 0x21);
+    docPushLe32_(local, crc &gt;&gt;&gt; 0);
+    docPushLe32_(local, db.length);
+    docPushLe32_(local, db.length);
+    docPushLe16_(local, nb.length);
+    docPushLe16_(local, 0);
+    for (var a = 0; a &lt; nb.length; a++) local.push(nb[a]);
+    for (var b = 0; b &lt; db.length; b++) local.push(db[b]);
+    for (var c = 0; c &lt; local.length; c++) out.push(local[c]);
+
+    var cd = [];
+    docPushLe32_(cd, 0x02014b50);
+    docPushLe16_(cd, 20);
+    docPushLe16_(cd, 20);
+    docPushLe16_(cd, 0);
+    docPushLe16_(cd, 0);
+    docPushLe16_(cd, 0);
+    docPushLe16_(cd, 0x21);
+    docPushLe32_(cd, crc &gt;&gt;&gt; 0);
+    docPushLe32_(cd, db.length);
+    docPushLe32_(cd, db.length);
+    docPushLe16_(cd, nb.length);
+    docPushLe16_(cd, 0);
+    docPushLe16_(cd, 0);
+    docPushLe16_(cd, 0);
+    docPushLe16_(cd, 0);
+    docPushLe32_(cd, 0);
+    docPushLe32_(cd, offset);
+    for (var d = 0; d &lt; nb.length; d++) cd.push(nb[d]);
+    for (var e = 0; e &lt; cd.length; e++) central.push(cd[e]);
+
+    offset += local.length;
+  }
+
+  var cdOffset = out.length;
+  for (var f = 0; f &lt; central.length; f++) out.push(central[f]);
+  var eocd = [];
+  docPushLe32_(eocd, 0x06054b50);
+  docPushLe16_(eocd, 0);
+  docPushLe16_(eocd, 0);
+  docPushLe16_(eocd, files.length);
+  docPushLe16_(eocd, files.length);
+  docPushLe32_(eocd, central.length);
+  docPushLe32_(eocd, cdOffset);
+  docPushLe16_(eocd, 0);
+  for (var g = 0; g &lt; eocd.length; g++) out.push(eocd[g]);
+  return out;
+}
+
+function docPushLe16_(arr, v) {
+  arr.push(v &amp; 255, (v &gt;&gt; 8) &amp; 255);
+}
+
+function docPushLe32_(arr, v) {
+  v = v &gt;&gt;&gt; 0;
+  arr.push(v &amp; 255, (v &gt;&gt; 8) &amp; 255, (v &gt;&gt; 16) &amp; 255, (v &gt;&gt; 24) &amp; 255);
+}
+
+/** ZIP 항목 CRC-32 */
+function docZipCrc32_(bytes) {
+  var table = docZipCrc32Table_();
+  var crc = 0xFFFFFFFF;
+  for (var i = 0; i &lt; bytes.length; i++) {
+    crc = (crc &gt;&gt;&gt; 8) ^ table[(crc ^ (bytes[i] &amp; 255)) &amp; 255];
+  }
+  return (crc ^ 0xFFFFFFFF) &gt;&gt;&gt; 0;
+}
+
+var __zipCrcTable = null;
+function docZipCrc32Table_() {
+  if (__zipCrcTable) return __zipCrcTable;
+  var t = [];
+  for (var n = 0; n &lt; 256; n++) {
+    var c = n;
+    for (var k = 0; k &lt; 8; k++) c = (c &amp; 1) ? (0xEDB88320 ^ (c &gt;&gt;&gt; 1)) : (c &gt;&gt;&gt; 1);
+    t.push(c &gt;&gt;&gt; 0);
+  }
+  __zipCrcTable = t;
+  return t;
+}
+
+/* =====================================================================
+ * 14. 정리 트리거 (5.7 / 4.1.4 / 4.4)
+ * ===================================================================== */
+
+function cleanupPrintQueue() {
+  var report = { unfinished_removed: 0, ready_removed: 0, tokens_removed: 0, counters_removed: 0, convert_tmp_removed: 0, errors: 0 };
+
+  // (1) `.ready` 없는 미완료 업로드: 마지막 청크 수신 후 1시간
+  try {
+    var jobsFolder = getFolder_('jobs');
+    var it = jobsFolder.getFolders();
+    var scan = 0;
+    while (it.hasNext() &amp;&amp; scan &lt; 200) {
+      var folder = it.next();
+      scan++;
+      var jobId = folder.getName();
+      if (findChildFile_(folder, '.ready')) {
+        // 1단계 폴백: 데몬 가동 전에는 7일(READY_KEEP_HOURS=168) 지난 완료 작업도 정리
+        // 데몬이 장기간 중단되면 대기 작업이 48시간만에 사라지던 문제를 막기 위해 7일로 늘렸다(P1-7)
+        var meta = readJson_(findChildFile_(folder, 'meta.json'));
+        if (meta &amp;&amp; minutesSince_(meta.requested_at) &gt; CFG.READY_KEEP_HOURS * 60) {
+          folder.setTrashed(true);
+          report.ready_removed++;
+        }
+        continue;
+      }
+      var last = prop_('upl:' + jobId);
+      if (!last) {
+        var meta2 = readJson_(findChildFile_(folder, 'meta.json'));
+        last = meta2 ? meta2.requested_at : isoKst_(folder.getLastUpdated());
+      }
+      if (minutesSince_(last) &gt; CFG.UNFINISHED_KEEP_MIN) {
+        folder.setTrashed(true);
+        delProp_('upl:' + jobId);
+        delProp_('uplh:' + jobId);
+        delProp_('metafile:' + jobId);
+        report.unfinished_removed++;
+      }
+    }
+  } catch (e) {
+    report.errors++;
+    console.warn('cleanup jobs: ' + e);
+  }
+
+  // (2) 만료 토큰(만료 1일 경과) 및 오래된 카운터
+  try {
+    var all = props_().getProperties();
+    var now = Date.now();
+    for (var k in all) {
+      if (!all.hasOwnProperty(k)) continue;
+      if (k.indexOf('tok:') === 0) {
+        var rec = null;
+        try { rec = JSON.parse(all[k]); } catch (e2) { rec = null; }
+        var exp = rec ? parseTime_(rec.expires_at) : 0;
+        if (!rec || (exp &amp;&amp; exp &lt; now - 86400000)) {
+          delProp_(k);
+          report.tokens_removed++;
+        }
+      } else if (k.indexOf('rl:') === 0 || k.indexOf('sheets:') === 0) {
+        var suffix = k.split(':').pop();
+        if (/^\d{8}$/.test(suffix) &amp;&amp; suffix &lt; ymd_(new Date(now - 7 * 86400000))) {
+          delProp_(k);
+          report.counters_removed++;
+        }
+      } else if (k.indexOf('dup:') === 0) {
+        var dup = null;
+        try { dup = JSON.parse(all[k]); } catch (e3) { dup = null; }
+        if (!dup || minutesSince_(dup.at) &gt; 7 * 24 * 60) {
+          delProp_(k);
+          report.counters_removed++;
+        }
+      }
+    }
+  } catch (e4) {
+    report.errors++;
+    console.warn('cleanup props: ' + e4);
+  }
+
+  // (3) Word 변환 임시 폴더 — 변환이 중간에 끊긴 잔여분
+  try {
+    var tmpBase = findChildFolder_(getFolder_('root'), 'convert_tmp');
+    if (tmpBase) {
+      var itTmp = tmpBase.getFolders();
+      var scanTmp = 0;
+      while (itTmp.hasNext() &amp;&amp; scanTmp &lt; 100) {
+        var tmpFolder = itTmp.next();
+        scanTmp++;
+        if (minutesSince_(isoKst_(tmpFolder.getLastUpdated())) &gt; CFG.DOC_TMP_KEEP_MIN) {
+          tmpFolder.setTrashed(true);
+          report.convert_tmp_removed++;
+        }
+      }
+    }
+  } catch (e5) {
+    report.errors++;
+    console.warn('cleanup convert_tmp: ' + e5);
+  }
+
+  console.info('cleanupPrintQueue: ' + JSON.stringify(report));
+  return report;
+}
+
+function installPrintTriggers() {
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i &lt; triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'cleanupPrintQueue') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger('cleanupPrintQueue')
+    .timeBased()
+    .atHour(4)
+    .nearMinute(10)
+    .everyDays(1)
+    .inTimezone(TZ)
+    .create();
+  return 'cleanupPrintQueue 일일 트리거(04:10 KST)를 등록했습니다.';
+}
+
+/* =====================================================================
+ * 15. 최초 설정 — Apps Script 웹 에디터에서 1회 실행
+ * ===================================================================== */
+
+/**
+ * 최초 1회 실행.
+ *   setupPrintSystem({ familyPin: 'Hmay!Print2026', adminPin: 'Adm1n#Print-2026' })
+ *   setupPrintSystem()      // PIN 을 인수로 남기지 않고 Script Properties 로 넘길 때
+ *
+ * PIN 은 영문·숫자·기호 6~30자리(공백 불가).
+ *  - 인수로 받은 PIN 이 없으면 Script Properties `SETUP_FAMILY_PIN` / `SETUP_ADMIN_PIN` 을 읽어
+ *    AES-256 으로 암호화(`PIN_ENC` / `ADMIN_PIN_ENC`)해 저장하고, 그 **임시 속성은 즉시 삭제**한다.
+ *    (코드에 PIN 을 적지 않고 브라우저 속성 UI 로만 넘기기 위한 경로)
+ *  - 시크릿이 없으면 만들고, 폴더 ID 를 검증·기록한 뒤 정리 트리거를 건다.
+ * 기존 기기 토큰은 그대로 둔다(PIN 을 바꿀 때는 rotatePin() 사용).
+ */
+function setupPrintSystem(opts) {
+  opts = opts || {};
+  var messages = [];
+
+  if (!prop_('PIN_AES_KEY')) { setProp_('PIN_AES_KEY', randomToken_()); messages.push('PIN_AES_KEY(256비트) 생성'); }
+  if (!prop_('SERVER_PEPPER')) { setProp_('SERVER_PEPPER', randomToken_()); messages.push('SERVER_PEPPER 생성'); }
+  if (!prop_('OWNER_EMAIL')) { setProp_('OWNER_EMAIL', Session.getEffectiveUser().getEmail()); messages.push('OWNER_EMAIL 기록'); }
+
+  // 폴더 ID 검증
+  var keys = ['root', 'jobs', 'processing', 'control', 'status'];
+  for (var i = 0; i &lt; keys.length; i++) {
+    var id = prop_('FOLDER_ID_' + keys[i].toUpperCase()) || DEFAULT_FOLDERS[keys[i]];
+    var f = DriveApp.getFolderById(id);        // 실패하면 여기서 예외
+    setProp_('FOLDER_ID_' + keys[i].toUpperCase(), id);
+    messages.push(keys[i] + ' 폴더 확인: ' + f.getName());
+  }
+
+  // PIN 저장 — 인수 우선, 없으면 임시 속성. 어느 경우든 임시 속성은 끝나면 지운다.
+  try {
+    var familyPin = pinFromSetup_(opts.familyPin, 'SETUP_FAMILY_PIN');
+    var adminPin = pinFromSetup_(opts.adminPin, 'SETUP_ADMIN_PIN');
+
+    if (familyPin !== null) {
+      if (!isValidPin_(familyPin)) {
+        throw new Error('가족 PIN 은 영문·숫자·기호 6~30자리여야 합니다(공백 불가). 입력한 값: ' +
+          familyPin.length + '자리');
+      }
+      setProp_('PIN_ENC', aes256Encrypt_(familyPin, prop_('PIN_AES_KEY')));
+      messages.push('가족 PIN 저장(AES-256)' + (opts.familyPin ? '' : ' — SETUP_FAMILY_PIN 에서 읽음'));
+    }
+    if (adminPin !== null) {
+      if (!isValidPin_(adminPin)) {
+        throw new Error('관리자 PIN 은 영문·숫자·기호 6~30자리여야 합니다(공백 불가). 입력한 값: ' +
+          adminPin.length + '자리');
+      }
+      setProp_('ADMIN_PIN_ENC', aes256Encrypt_(adminPin, prop_('PIN_AES_KEY')));
+      messages.push('관리자 PIN 저장(AES-256)' + (opts.adminPin ? '' : ' — SETUP_ADMIN_PIN 에서 읽음'));
+    }
+  } finally {
+    // 평문 PIN 을 속성에 남기지 않는다(성공·실패 모두)
+    if (prop_('SETUP_FAMILY_PIN') || prop_('SETUP_ADMIN_PIN')) {
+      delProp_('SETUP_FAMILY_PIN');
+      delProp_('SETUP_ADMIN_PIN');
+      messages.push('임시 PIN 속성(SETUP_FAMILY_PIN/SETUP_ADMIN_PIN) 삭제');
+    }
+  }
+
+  // 예전 단방향 HMAC 방식의 잔여 키 정리(이 버전은 PIN_ENC/AES-256 만 쓴다)
+  var legacy = ['PIN_HMAC', 'ADMIN_PIN_HMAC', 'PIN_SALT', 'ADMIN_PIN_SALT', 'PIN_SECRET'];
+  var removed = [];
+  for (i = 0; i &lt; legacy.length; i++) {
+    if (prop_(legacy[i])) { delProp_(legacy[i]); removed.push(legacy[i]); }
+  }
+  if (removed.length) messages.push('구 HMAC 방식 키 정리: ' + removed.join(', '));
+
+  if (!prop_('PIN_ENC')) messages.push('가족 PIN 은 아직 설정되지 않았습니다 — 나중에 rotatePin() 으로 정하세요.');
+  if (!prop_('ADMIN_PIN_ENC')) messages.push('관리자 PIN 은 아직 설정되지 않았습니다 — 나중에 rotatePin() 으로 정하세요.');
+
+  messages.push(installPrintTriggers());
+  var text = messages.join('\n');
+  console.info(text);
+  return text;
+}
+
+/**
+ * setupPrintSystem 의 PIN 입력 경로. 인수가 비어 있으면 Script Properties 의 임시 키를 읽는다.
+ * 읽는 즉시 속성을 지워(평문 PIN 이 남지 않게) 값을 돌려준다. 없으면 null.
+ */
+function pinFromSetup_(argValue, propKey) {
+  if (argValue !== undefined &amp;&amp; argValue !== null &amp;&amp; String(argValue) !== '') {
+    return String(argValue);
+  }
+  var v = prop_(propKey);
+  if (!v) return null;
+  delProp_(propKey);
+  return String(v);
+}
+
+/** PIN 로테이션: 새 PIN 을 AES-256 으로 저장 + 발급 시각 컷오프로 전체 기기 토큰 무효화(4.1.4) */
+function rotatePin(newFamilyPin, newAdminPin) {
+  if (!prop_('PIN_AES_KEY')) {
+    setProp_('PIN_AES_KEY', randomToken_());
+  }
+  var key = prop_('PIN_AES_KEY');
+
+  if (newFamilyPin !== undefined &amp;&amp; newFamilyPin !== null &amp;&amp; String(newFamilyPin) !== '') {
+    if (!isValidPin_(newFamilyPin)) throw new Error('새 가족 PIN 은 영문·숫자·기호 6~30자리여야 합니다(공백 불가).');
+    setProp_('PIN_ENC', aes256Encrypt_(String(newFamilyPin), key));
+  }
+  if (newAdminPin !== undefined &amp;&amp; newAdminPin !== null &amp;&amp; String(newAdminPin) !== '') {
+    if (!isValidPin_(newAdminPin)) throw new Error('새 관리자 PIN 은 영문·숫자·기호 6~30자리여야 합니다(공백 불가).');
+    setProp_('ADMIN_PIN_ENC', aes256Encrypt_(String(newAdminPin), key));
+  }
+  if (!prop_('PIN_ENC')) throw new Error('새 가족 PIN 이 필요합니다.');
+
+  var all = props_().getProperties();
+  var n = 0;
+  for (var k in all) {
+    if (!all.hasOwnProperty(k)) continue;
+    if (k.indexOf('tok:') === 0) { delProp_(k); n++; }
+    else if (k.indexOf('dev:') === 0) { delProp_(k); }
+  }
+  return 'PIN 을 AES-256 으로 저장했고 기기 토큰 ' + n + '개를 무효화했습니다. 가족은 새 PIN 으로 다시 등록해 주세요.';
+}
+
+/** 설정 자가 점검 — 배포 후 에디터에서 실행 */
+function selfTestPrintQueue() {
+  var lines = [];
+  var okCount = 0;
+  var failCount = 0;
+
+  function check(name, fn) {
+    try {
+      var v = fn();
+      if (v === true || v === undefined || v === null) { lines.push('[OK]   ' + name); okCount++; }
+      else { lines.push('[OK]   ' + name + ' → ' + v); okCount++; }
+    } catch (e) {
+      lines.push('[FAIL] ' + name + ' → ' + e);
+      failCount++;
+    }
+  }
+
+  check('PIN_AES_KEY', function () {
+    var k = prop_('PIN_AES_KEY');
+    if (!k) throw new Error('없음 — setupPrintSystem 실행 필요');
+    if (!/^[0-9a-f]{64}$/i.test(k)) throw new Error('256비트(hex 64자)가 아님');
+    return '256비트(64자 hex)';
+  });
+  check('SERVER_PEPPER', function () { if (!prop_('SERVER_PEPPER')) throw new Error('없음 — setupPrintSystem 실행 필요'); return '설정됨'; });
+  check('PIN_ENC', function () {
+    var enc = prop_('PIN_ENC');
+    if (!enc) throw new Error('없음 — 가족 PIN 미설정');
+    if (enc.indexOf(AES_ENV_VERSION + ':') !== 0) throw new Error('저장 형식이 AES-256 봉투가 아님');
+    var pin = aes256Decrypt_(enc, prop_('PIN_AES_KEY'));    // 태그·패딩 검증까지 포함
+    if (!isValidPin_(pin)) throw new Error('저장된 PIN 이 정책(영문·숫자·기호 6~30자리)을 벗어남');
+    return 'AES-256 복호화 OK';
+  });
+  check('ADMIN_PIN_ENC', function () {
+    var enc = prop_('ADMIN_PIN_ENC');
+    if (!enc) throw new Error('없음 — 관리자 PIN 미설정');
+    var pin = aes256Decrypt_(enc, prop_('PIN_AES_KEY'));
+    if (!isValidPin_(pin)) throw new Error('저장된 관리자 PIN 이 정책을 벗어남');
+    return 'AES-256 복호화 OK';
+  });
+
+  var keys = ['root', 'jobs', 'processing', 'control', 'status'];
+  for (var i = 0; i &lt; keys.length; i++) {
+    (function (key) {
+      check('폴더 ' + key, function () {
+        var id = prop_('FOLDER_ID_' + key.toUpperCase()) || DEFAULT_FOLDERS[key];
+        var f = DriveApp.getFolderById(id);
+        return f.getName() + ' (' + id + ')';
+      });
+    })(keys[i]);
+  }
+
+  check('부모-자식 관계', function () {
+    var root = getFolder_('root');
+    var map = { jobs: 'jobs', processing: 'processing', control: 'control', status: 'status' };
+    var out = [];
+    for (var k in map) {
+      var child = getFolder_(k);
+      var parents = child.getParents();
+      var found = false;
+      while (parents.hasNext()) {
+        if (parents.next().getId() === root.getId()) found = true;
+      }
+      if (!found) throw new Error(k + ' 폴더가 PrintQueue 아래에 없습니다');
+      out.push(k);
+    }
+    return out.join(', ');
+  });
+
+  check('status.json(선택)', function () {
+    var f = findChildFile_(getFolder_('status'), 'status.json');
+    return f ? '있음' : '없음 — 데몬 가동 전이면 정상(폴백 집계 사용)';
+  });
+
+  check('장수 계산', function () {
+    var o = normalizeOptions_({ copies: 2, color: 'mono', nup: 2, duplex: 'none' }, 10).value;
+    var plan = computeSheetPlan_(o, 10);
+    if (plan.total_sheets !== 10) throw new Error('10쪽 2부 2쪽모아 단면 = ' + plan.total_sheets + ' (기대 10)');
+    var o2 = normalizeOptions_({ copies: 2, nup: 2, duplex: 'manual_long' }, 10).value;
+    var plan2 = computeSheetPlan_(o2, 10);
+    if (plan2.total_sheets !== 6) throw new Error('수동 양면 = ' + plan2.total_sheets + ' (기대 6)');
+    var o3 = normalizeOptions_({ copies: 20 }, 100).value;
+    var plan3 = computeSheetPlan_(o3, 100);
+    if (plan3.total_sheets !== 2000) throw new Error('100쪽 20부 = ' + plan3.total_sheets + ' (기대 2000)');
+    return '10쪽2부2쪽모아 단면 10장 / 수동양면 6장 / 100쪽20부 2000장';
+  });
+
+  check('페이지 범위', function () {
+    var r = parsePageRange_('1-3, 5', 10);
+    if (!r || r.join(',') !== '1,2,3,5') throw new Error('파싱 실패');
+    if (parsePageRange_('1-30', 10) !== null) throw new Error('범위 초과를 걸러내지 못함');
+    return '1-3, 5 → 4쪽';
+  });
+
+  check('옵션 화이트리스트', function () {
+    var o = normalizeOptions_({ duplex: 'two-sided-long-edge', sides: 'two-sided', nup: 9, copies: 99 }, 4).value;
+    if (o.duplex !== 'none') throw new Error('duplex 기본값 아님');
+    if (o.sides !== 'one-sided') throw new Error('sides 강제 실패');
+    if (o.copies !== CFG.MAX_COPIES) throw new Error('copies 상한 실패');
+    if (o.nup !== 1) throw new Error('nup 기본값 실패');
+    return '자동 양면 제거·단면 강제·부수 20 상한 확인';
+  });
+
+  check('PIN 정책(영문·숫자·기호 6~30자리)', function () {
+    var good = ['abcdef', 'Hmay!2026', 'A1b2C3d4E5f6G7h8I9j0!@#$%^&amp;*()', '~!@#$%^&amp;*()_+-='];
+    var bad = ['Abc12', 'A1b2C3d4E5f6G7h8I9j0!@#$%^&amp;*()L', 'abc def', '가나다라마바', 'abcde\t'];
+    var i;
+    for (i = 0; i &lt; good.length; i++) {
+      if (!isValidPin_(good[i])) throw new Error('통과해야 할 PIN 이 거부됨: ' + good[i].length + '자리');
+    }
+    for (i = 0; i &lt; bad.length; i++) {
+      if (isValidPin_(bad[i])) throw new Error('거부해야 할 PIN 이 통과됨: ' + bad[i].length + '자리');
+    }
+    return '6~30자리 허용 / 5·31·공백·한글 거부';
+  });
+
+  check('AES-256 암복호화(Encrypt-then-MAC)', function () {
+    var key = prop_('PIN_AES_KEY');
+    if (!key) key = randomToken_();
+    var sample = 'Hmay!Print-2026_AES#30';          // 24자(영문·숫자·기호)
+    var enc = aes256Encrypt_(sample, key);
+    if (enc === sample || enc.indexOf(sample) &gt;= 0) throw new Error('평문이 그대로 들어 있음');
+    if (enc.indexOf(AES_ENV_VERSION + ':') !== 0) throw new Error('봉투 형식이 아님');
+    if (aes256Decrypt_(enc, key) !== sample) throw new Error('복호화 결과가 다름');
+    var parts = enc.split(':');
+    if (parts[1].length !== 32) throw new Error('IV 가 16바이트가 아님');
+    // 태그 1비트 변조 → 거부
+    var tag = parts[3];
+    var flipped = (tag.charAt(0) === '0' ? '1' : '0') + tag.substring(1);
+    var tampered = [parts[0], parts[1], parts[2], flipped].join(':');
+    var blocked = false;
+    try { aes256Decrypt_(tampered, key); } catch (e2) { blocked = true; }
+    if (!blocked) throw new Error('변조된 태그가 통과됨');
+    return '왕복 OK · 태그 변조 차단';
+  });
+
+  var summary = '자가 점검: OK ' + okCount + ' / FAIL ' + failCount;
+  var text = summary + '\n' + lines.join('\n');
+  console.info(text);
+  return text;
+}
+</textarea></body></html>
