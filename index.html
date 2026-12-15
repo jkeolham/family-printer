@@ -363,21 +363,21 @@
   /* ── 하단 CTA + 탭 ── */
   .cta-bar{
     position:fixed;left:0;right:0;z-index:24;bottom:calc(66px + env(safe-area-inset-bottom));
-    padding:14px 16px 10px;
-    background:linear-gradient(to top, var(--bg) 46%, rgba(0,0,0,0));
+    padding:12px 16px;background:var(--bg);border-top:1px solid var(--line);
   }
   .cta-bar[hidden]{display:none}
   .cta-inner{max-width:600px;margin:0 auto}
   .cta-bar .btn{min-height:56px;font-size:17px;font-weight:800;border-radius:17px}
   .tabbar{
     position:fixed;left:0;right:0;bottom:0;z-index:26;
-    display:flex;padding:0 10px calc(6px + env(safe-area-inset-bottom));
+    display:flex;justify-content:center;padding:0 10px calc(6px + env(safe-area-inset-bottom));
     background:var(--bg-bar);border-top:1px solid var(--line);
     -webkit-backdrop-filter:blur(18px) saturate(150%); backdrop-filter:blur(18px) saturate(150%);
   }
+  body.cta-on .tabbar{border-top-color:transparent}
   .tabbar[hidden]{display:none}
   .tabbar button{
-    flex:1;min-height:60px;border:0;background:transparent;color:var(--muted);
+    flex:0 1 200px;max-width:200px;min-height:60px;border:0;background:transparent;color:var(--muted);
     font-size:11px;font-weight:800;display:flex;flex-direction:column;align-items:center;
     justify-content:center;gap:3px;padding:6px 2px;border-radius:14px;transition:.15s;
   }
@@ -1071,7 +1071,7 @@
     $('topbar').hidden = true;
     $('main').hidden = true;
     $('tabbar').hidden = true;
-    $('ctaBar').hidden = true;
+    setCta(false);
     $('loginView').hidden = false;
     showLoginError('기기 인증이 만료되었습니다. PIN을 다시 입력해 주세요.');
     stopPoll();
@@ -1108,13 +1108,18 @@
     } else b.hidden = true;
   }
 
+  function setCta(visible) {
+    $('ctaBar').hidden = !visible;
+    document.body.classList.toggle('cta-on', !!visible);
+  }
+
   function setTab(tab) {
     st.tab = tab;
     ['print', 'status', 'guide'].forEach(function (t) {
       $('panel-' + t).hidden = (t !== tab);
       $('tab-' + t).setAttribute('aria-selected', t === tab ? 'true' : 'false');
     });
-    $('ctaBar').hidden = (tab !== 'print' || !$('sendBox').hidden);
+    setCta(tab === 'print' && $('sendBox').hidden);
     if (tab === 'guide') stopPoll();
     else { refreshStatus(); schedulePoll(); }
   }
@@ -1425,7 +1430,7 @@
   function setSendScreen(icon, tone, title, desc, actions) {
     $('pickBox').hidden = true;
     $('sendBox').hidden = false;
-    $('ctaBar').hidden = true;
+    setCta(false);
     var ic = $('sendIcon');
     ic.textContent = icon;
     ic.className = 'send-icon' + (tone ? ' ' + tone : '');
@@ -1440,7 +1445,7 @@
     st.busy = false;
     $('sendBox').hidden = true;
     $('pickBox').hidden = false;
-    $('ctaBar').hidden = st.tab !== 'print';
+    setCta(st.tab === 'print');
     st.jobId = null;
     setSendProgress(0, '');
     updatePlanCard();
@@ -2106,7 +2111,7 @@
               $('topbar').hidden = true;
               $('main').hidden = true;
               $('tabbar').hidden = true;
-              $('ctaBar').hidden = true;
+              setCta(false);
               $('loginView').hidden = false;
               $('pinInput').value = '';
               stopPoll();
